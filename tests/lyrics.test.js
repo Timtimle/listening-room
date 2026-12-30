@@ -46,3 +46,29 @@ test('song matching: right song in, same-titled songs out', () => {
   assert.equal(L.pick([{ title: '海沿いの終電', artist: '別の人', duration: 230 }], want('海沿いの終電', 'Yui Shiomi', 252)), null);
   assert.equal(L.pick([{ title: 'Hello', artist: 'Red Kites', duration: 295 }], want('Hello', 'North Harbour', 296)), null);
 });
+
+test('covers by somebody else are marked weak and never picked on their own', () => {
+  const want = { tries: [{ title: 'Umibe no Shuuden', artist: 'Anime Channel' }], duration: 252 };
+  const cover = { title: 'Umibe no Shuuden', artist: 'Red Kites', duration: 252 };
+  assert.equal(L.rank([cover], want)[0].weak, true);
+  assert.equal(L.pick([cover], want), null);
+});
+
+test('language is read from the letters', () => {
+  assert.equal(L.langOf('終電の窓に海が映る'), 'ja');
+  assert.equal(L.langOf('Chuyến tàu cuối ven biển'), 'vi');
+  assert.equal(L.langOf('막차 창문에 바다가 비친다'), 'ko');
+  assert.equal(L.langOf('The last train'), 'latin');
+});
+
+test('YouTube captions: sound notes dropped, second language kept apart, words timed', () => {
+  const file = (events) => JSON.stringify({ events });
+  const made = L.parseCaptions(file([
+    { tStartMs: 0, dDurationMs: 900, segs: [{ utf8: '[音楽]' }] },
+    { tStartMs: 1000, dDurationMs: 9000, segs: [{ utf8: '♪ 海が映る\numi ga utsuru' }] },
+    { tStartMs: 5000, dDurationMs: 2000, segs: [{ utf8: '君の声' }] }
+  ]), false);
+  assert.deepEqual(made.map((l) => [l.t, l.d, l.text, l.sub]), [[1, 4, '海が映る', 'umi ga utsuru'], [5, 2, '君の声', undefined]]);
+  const heard = L.parseCaptions(file([{ tStartMs: 2000, dDurationMs: 1500, segs: [{ utf8: 'last' }, { utf8: ' train', tOffsetMs: 600 }] }]), true);
+  assert.deepEqual(heard[0].words.map((w) => w.t), [2, 2.6]);
+});

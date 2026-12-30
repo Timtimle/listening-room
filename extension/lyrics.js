@@ -90,26 +90,61 @@
 
   const cjk = (s) => /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/.test(s || '');
 
-  // want: { tries: [{title, artist}], duration }; cand: { title, artist, duration }
-  const score = (cand, want) => {
-    let best = -1;
+  // Which language a text is in, as far as its letters can tell
+  const langOf = (text) => {
+    const n = (re) => (String(text).match(re) || []).length;
+    const kana = n(/[\u3040-\u30ff]/g), hangul = n(/[\uac00-\ud7af]/g), han = n(/[\u3400-\u9fff]/g), latin = n(/[a-z]/gi);
+    if (kana && kana + han > latin * 0.25) return 'ja';
+    if (hangul > latin * 0.25 && hangul) return 'ko';
+    if (han > latin * 0.25 && han) return 'zh';
+    if (n(/[ăđơưạảấầẩẫậắằẳẵặẹẻẽếềểễệỉịọỏốồổỗộớờởỡợụủứừửữựỳỵỷỹ]/gi) > latin * 0.03) return 'vi';
+    return 'latin';
+  };
+
+  // want: { tries: [{title, artist}], duration, lang }; cand: { title, artist, duration }
+  // "weak" means title and length agree but the artist does not, as with covers
+  const rate = (cand, want) => {
+    let best = null;
     for (const w of want.tries) {
       const ts = like(cand.title, w.title);
       const as = like(cand.artist, w.artist);
       const dd = want.duration && cand.duration ? Math.abs(cand.duration - want.duration) : 99;
       // When the artist is written in another script on each side, trust the title and the length
-      const otherScript = cjk(cand.artist) !== cjk(w.artist);
+      const otherScript = cjk(cand.artist) !== cjk(w.artist) && cjk(w.title);
       const rare = cjk(w.title) ? norm(w.title).length >= 3 : norm(w.title).length >= 10;
-      const ok = (ts >= 0.8 && as >= 0.55 && dd <= 6) || (ts >= 0.95 && dd <= 2 && rare && otherScript) || (ts >= 0.95 && dd <= 1 && rare);
-      if (ok) best = Math.max(best, ts * 3 + as * 2 - dd * 0.4 + 3);
+      const strong = (ts >= 0.8 && as >= 0.55 && dd <= 6) || (ts >= 0.95 && dd <= 2 && rare && otherScript);
+      if (!strong && !(ts >= 0.95 && dd <= 2 && rare)) continue;
+      const score = ts * 3 + as * 2 - dd * 0.4 + (strong ? 3 : 0);
+      if (!best || score > best.score) best = { cand, score, weak: !strong };
     }
     return best;
   };
+  const rank = (list, want) => list.map((c) => rate(c, want)).filter(Boolean).sort((a, b) => b.score - a.score);
+  const pick = (list, want) => { const top = rank(list, want).find((r) => !r.weak); return top ? top.cand : null; };
 
-  const pick = (list, want) => {
-    let top = null, max = -1;
-    for (const c of list) { const s = score(c, want); if (s > max) { max = s; top = c; } }
-    return max >= 0 ? top : null;
+  // YouTube captions (json3) to lines. Automatic captions carry a time for every word.
+  const parseCaptions = (text, auto) => {
+    let data;
+    try { data = JSON.parse(text); } catch { return []; }
+    const out = [];
+    for (const e of data.events || []) {
+      if (!e.segs || e.aAppend) continue;
+      const rows = e.segs.map((x) => x.utf8 || '').join('').split('\n').map((r) => r.replace(/[♪♫♬]/g, '').trim()).filter((r) => r && !/^[[(（【].*[\])）】]$/.test(r));
+      if (!rows.length) continue;
+      const own = rows.filter(cjk), other = rows.filter((r) => !cjk(r));
+      const split = own.length && other.length;
+      const line = { t: e.tStartMs / 1000, d: (e.dDurationMs || 0) / 1000, text: (split ? own : rows).join(' ') };
+      if (split) line.sub = other.join(' ');
+      if (auto && e.segs.some((x) => x.tOffsetMs)) {
+        const segs = e.segs.filter((x) => x.utf8 && x.utf8.trim());
+        line.words = segs.map((x, i) => { const at = x.tOffsetMs || 0, to = segs[i + 1] ? segs[i + 1].tOffsetMs : Math.min(e.dDurationMs, at + 900); return { t: (e.tStartMs + at) / 1000, d: Math.max(0.08, (to - at) / 1000), s: x.utf8 }; });
+      }
+      const last = out[out.length - 1];
+      if (last && last.text === line.text && line.t - last.t < 8) { last.d = line.t + line.d - last.t; continue; }
+      if (last) last.d = Math.min(last.d, line.t - last.t);
+      out.push(line);
+    }
+    return out;
   };
 
   // Splits a video title into song and artist; returns the possible readings, most likely first
@@ -132,13 +167,15 @@
       add(clean, artist);
     }
     let show = { title: clean, artist };
-    if (!topic) {
+    const quoted = !topic && clean.match(/[「『]([^」』]{2,})[」』]/);
+    if (quoted) show = { title: quoted[1].trim(), artist: clean.slice(0, quoted.index).trim() || artist };
+    else if (!topic) {
       const cut = clean.split(/\s+[-–—]\s+/);
       if (cut.length === 2 && like(cut[0], artist) > 0.5) show = { title: cut[1], artist };
     }
     return { tries, show };
   };
 
-  root.GocNhac = Object.assign(root.GocNhac || {}, { parseLrc, parseYrc, tidy, pairSub, like, score, pick, readTitle });
+  root.GocNhac = Object.assign(root.GocNhac || {}, { parseLrc, parseYrc, parseCaptions, tidy, pairSub, like, langOf, rank, pick, readTitle });
   if (typeof module !== 'undefined') module.exports = root.GocNhac;
 })(typeof self !== 'undefined' ? self : globalThis);

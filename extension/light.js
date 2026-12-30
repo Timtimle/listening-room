@@ -1,7 +1,7 @@
 // Background: the cover's own colours, moving like light through a dark room.
 (function (root) {
   const FRAG = `precision highp float;
-uniform sampler2D a, b; uniform float m, t, asp, dim; uniform vec3 a1, a2, b1, b2; varying vec2 u;
+uniform sampler2D a, b; uniform float m, t, asp, dim, sway; uniform vec3 beat; uniform vec3 a1, a2, b1, b2; varying vec2 u;
 vec2 fold(vec2 p) { return abs(mod(p + 1.0, 2.0) - 1.0); }
 vec2 flow(vec2 p, float zoom, float s) {
   float r = length(p), w = 0.5 * sin(s * 0.09) + 0.85 * exp(-1.6 * r);
@@ -17,15 +17,26 @@ float pool(vec2 p, vec2 c, float r) { vec2 d = (p - c) / r; return exp(-dot(d, d
 void main() {
   vec2 p = (u - 0.5) * vec2(asp, 1.0);
   // Two layers at different depths
+  p *= 1.0 - 0.035 * beat.x;
   vec2 far = flow(p * 0.72 + 0.4, 0.42, t * 0.7 + 60.0), near = flow(p, 0.52, t);
   vec3 cf = mix(texture2D(a, far).rgb, texture2D(b, far).rgb, m), cn = mix(texture2D(a, near).rgb, texture2D(b, near).rgb, m);
   vec3 c = mix(cf * 0.86, cn, 0.6 + 0.16 * sin(t * 0.13 + p.x * 1.4));
   // Two slow pools of light in the cover's strongest colours
   vec3 l1 = mix(a1, b1, m), l2 = mix(a2, b2, m);
   float x = 0.5 * asp;
-  c += l1 * 0.30 * pool(p, vec2(x * 0.75 * sin(t * 0.071 + 0.6), 0.36 * cos(t * 0.093)), 0.52);
-  c += l2 * 0.24 * pool(p, vec2(x * 0.85 * cos(t * 0.058 + 2.2), 0.42 * sin(t * 0.081 + 1.1)), 0.46);
+  c += l1 * (0.30 + 0.20 * beat.x) * pool(p, vec2(x * 0.75 * sin(t * 0.071 + 0.6), 0.36 * cos(t * 0.093)), 0.52);
+  c += l2 * (0.24 + 0.16 * beat.y) * pool(p, vec2(x * 0.85 * cos(t * 0.058 + 2.2), 0.42 * sin(t * 0.081 + 1.1)), 0.46);
   c *= 1.0 - 0.34 * smoothstep(0.30, 1.05, length((u - 0.5) * vec2(1.15, 1.0)) * 1.35);
+  // Three ribbons of light along the bottom, rocking with bass, middle and treble
+  float h = 1.0 - u.y, on = max(beat.x, max(beat.y, beat.z));
+  if (on > 0.004 && h < 0.5) {
+    for (int i = 0; i < 3; i++) {
+      float k = float(i), b = i == 0 ? beat.x : i == 1 ? beat.y : beat.z, a = 0.010 + (0.062 - 0.012 * k) * b;
+      float y = 0.085 + 0.052 * k + a * sin(p.x * (2.3 + 1.1 * k) + sway * (1.0 + 0.23 * k) + k * 2.1) + 0.55 * a * sin(p.x * (4.7 - 0.9 * k) - sway * 0.7 + k);
+      float d = h - y, edge = exp(-d * d / (d > 0.0 ? 0.00030 : 0.0016)), body = smoothstep(-0.16, 0.0, d) * step(d, 0.0);
+      c += (i == 1 ? l2 : i == 0 ? l1 : mix(l1, l2, 0.5) + 0.05) * (0.42 * edge + 0.16 * body) * min(1.0, on * 1.6) * (0.55 + 0.6 * b);
+    }
+  }
   // Never brighter than white text can sit on
   float g = dot(c, vec3(0.2126, 0.7152, 0.0722));
   c *= 0.40 / max(0.40, g + 0.35 * max(0.0, g - 0.3));
@@ -56,7 +67,7 @@ void main() {
   }
 
   function light(canvas) {
-    let gl = null, at = {}, failed = false, now = null, old = null, mixFrom = 0, clock = Math.random() * 200, last = 0, pace = 0, dim = 1;
+    let gl = null, at = {}, failed = false, now = null, old = null, mixFrom = 0, clock = Math.random() * 200, last = 0, pace = 0, dim = 1, sway = 0;
 
     function start() {
       const g = canvas.getContext('webgl', { antialias: false, powerPreference: 'low-power' });
@@ -75,7 +86,7 @@ void main() {
       g.enableVertexAttribArray(0);
       g.vertexAttribPointer(0, 2, g.FLOAT, false, 0, 0);
       at = {};
-      for (const k of ['a', 'b', 'm', 't', 'asp', 'dim', 'a1', 'a2', 'b1', 'b2']) at[k] = g.getUniformLocation(p, k);
+      for (const k of ['a', 'b', 'm', 't', 'asp', 'dim', 'sway', 'beat', 'a1', 'a2', 'b1', 'b2']) at[k] = g.getUniformLocation(p, k);
       return g;
     }
     canvas.addEventListener('webglcontextlost', (e) => { e.preventDefault(); gl = null; failed = true; for (const s of [now, old]) if (s) s.tex = null; });
@@ -120,7 +131,7 @@ void main() {
         return { tint: pair[0], picture: c };
       },
       // Eases to a stop when paused, then stops drawing altogether
-      draw(time, playing, still, level = 1) {
+      draw(time, playing, still, level = 1, beat = null) {
         if (!now) return;
         const step = Math.min(90, time - last) / 1000;
         last = time;
@@ -129,7 +140,9 @@ void main() {
         dim += (level - dim) * Math.min(1, step * 2.6);
         const mixing = !!old || Math.abs(level - dim) > 0.004, resized = canvas.clientWidth && canvas.dataset.shape !== `${innerWidth}x${innerHeight}`;
         if (pace < 0.012 && !mixing && !resized && now.tex) return;
-        clock += step * pace;
+        const [b, m, h] = beat && !still ? [beat.bass, beat.mid, beat.high] : [0, 0, 0];
+        clock += step * pace * (1 + 0.8 * m);
+        sway += step * pace * (0.9 + 2.2 * m + 1.2 * b);
         if (!gl && !failed) { gl = start(); failed = !gl; }
         if (!gl) { canvas.style.background = `center / cover url(${now.url || (now.url = now.c.toDataURL())})`; return; }
         const W = 320, H = Math.max(1, Math.round((320 * innerHeight) / innerWidth));
@@ -141,7 +154,7 @@ void main() {
         gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, texture(now));
         gl.uniform1i(at.a, 0); gl.uniform1i(at.b, 1);
         gl.uniform1f(at.m, k * k * (3 - 2 * k)); gl.uniform1f(at.t, clock); gl.uniform1f(at.asp, W / H);
-        gl.uniform1f(at.dim, dim);
+        gl.uniform1f(at.dim, dim); gl.uniform1f(at.sway, sway); gl.uniform3f(at.beat, b * pace, m * pace, h * pace);
         gl.uniform3fv(at.a1, from.pair[0]); gl.uniform3fv(at.a2, from.pair[1]); gl.uniform3fv(at.b1, now.pair[0]); gl.uniform3fv(at.b2, now.pair[1]);
         gl.drawArrays(gl.TRIANGLES, 0, 3);
         if (k >= 1 && old) { gl.deleteTexture(old.tex); old = null; }

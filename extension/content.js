@@ -3,7 +3,7 @@
   if (window.__gocnhac) return;
   window.__gocnhac = true;
 
-  const { readTitle, el, icon, I, clock, crisp, light, mini: Mini } = self.GocNhac;
+  const { readTitle, tidy, langOf, parseCaptions, isRomaji, joinRomaji, el, icon, I, clock, crisp, light, pulse, mini: Mini } = self.GocNhac;
   const $ = (s, r = document) => r.querySelector(s);
   const clamp = (x, a, b) => Math.min(b, Math.max(a, x));
   const smooth = (a, b, x) => { x = clamp((x - a) / (b - a), 0, 1); return x * x * (3 - 2 * x); };
@@ -22,6 +22,8 @@
 
   // ---------- State ----------
   let ui = null, bg = null, mini = null, fonts = [];
+  const beat = pulse();
+  let moving = true;            // light that follows the music
   let open = false, raf = 0, poll = 0, idleTimer = 0, toastTimer = 0, cardTimer = 0, freeTimer = 0, dimmed = '';
   let look = 'poster';          // cover | poster
   let cinema = false, cinemaFull = false;
@@ -62,7 +64,7 @@
     loud.append(icon(I.waves, 1.8).firstChild);
 
     n.lyrics = el('div', { class: 'side lyrics', on: { wheel: onWheel } });
-    n.rows = el('div', { class: 'rows' });
+    n.rows = el('div', { class: 'rows', on: { scroll: () => fadeRows() } });
     n.queue = el('div', { class: 'side queue' }, el('h2', {}, 'Up next'), n.rows);
     n.caption = el('div', { class: 'caption' });
     n.cardTitle = el('h1');
@@ -123,6 +125,7 @@
     send({ do: 'state' });
     startPoll();
     if (track) applyView();
+    if (moving && !beat.out.live) beat.attach(video());
     raf = requestAnimationFrame(frame);
     syncPlay();
     wake();
@@ -134,6 +137,7 @@
     if (cinema) leaveCinema();
     open = false;
     cancelAnimationFrame(raf);
+    beat.close();
     for (const t of [idleTimer, freeTimer, cardTimer, toastTimer, sharpTimer]) clearTimeout(t);
     removeEventListener('resize', onResize);
     if (!mini) stopPoll();
@@ -192,7 +196,7 @@
   async function setTrack(v) {
     const vid = page.vid, first = !track, ratio = v.videoWidth / v.videoHeight || 16 / 9;
     const { tries, show: name } = readTitle(page.title, page.author, page.media);
-    const mine = track = { vid, title: name.title, artist: name.artist, wide: !(/-\s*Topic$/i.test(page.author) || Math.abs(ratio - 1) < 0.08), ratio, lyrics: null, offset: 0, looking: true, made: new Map() };
+    const mine = track = { vid, natural: ratio, crop: null, sources: [], title: name.title, artist: name.artist, wide: !(/-\s*Topic$/i.test(page.author) || Math.abs(ratio - 1) < 0.08), ratio, lyrics: null, offset: 0, looking: true, made: new Map() };
 
     if (!first) { fadeOld(ui.plate); fadeOld(ui.poster); }
     for (const [i, [n, t]] of [[ui.title, name.title], [ui.artist, name.artist]].entries()) {
@@ -200,8 +204,7 @@
       if (!first && open) n.animate([{ opacity: 0, transform: 'translateY(8px)' }, { opacity: 1, transform: 'none' }], { duration: 520, delay: 120 + i * 60, easing: GLIDE, fill: 'backwards' });
     }
     if (mini) mini.song(name.title, name.artist);
-    ui.root.style.setProperty('--ar', mine.wide ? clamp(ratio, 0.6, 2.4) : 1);
-    ui.root.classList.toggle('wide', mine.wide && ratio > 1.1);
+    shape();
     ui.root.classList.toggle('seeking', true);
     setLines(null);
     fillQueue();
@@ -227,15 +230,91 @@
       if (mini) mini.art(miniArt(), mine.back);
     });
 
-    const saved = await store.get('off:' + vid);
-    const data = page.live ? null : await ask({ ask: 'lyrics', vid, want: { tries, duration: isFinite(v.duration) ? v.duration : 0 } });
+    if (open && moving) beat.attach(v);
+    const [offset, chosen] = await Promise.all([store.get('off:' + vid), store.get('from:' + vid)]);
     if (mine !== track) return;
+    mine.offset = offset || 0;
+    const cc = page.captions || [], lang = songLanguage(cc, tries);
+    const wanted = pickCaptions(cc, lang);
+    let data = null;
+    if (chosen && chosen !== 'match') { const c = wanted.find((x) => id(x) === chosen); if (c) data = await captions(mine, c); }
+    if (!data && !page.live) data = await ask({ ask: 'lyrics', vid, want: { tries, lang, duration: isFinite(v.duration) ? v.duration : 0 } });
+    if (data && data.lines && !data.id) data = { ...data, id: 'match' };
+    // Nothing found, or only words without timing: the video's own captions are better
+    if (mine === track && (!data || !data.lines || !data.synced)) for (const c of wanted) { const own = await captions(mine, c); if (own || mine !== track) { data = own || data; break; } }
+    if (mine !== track) return;
+    mine.sources = [...(chosen && chosen !== 'match' ? [{ id: 'match' }] : data && data.id === 'match' ? [{ id: 'match', data }] : []), ...wanted.map((c) => ({ id: id(c), cc: c }))];
+    mine.want = { tries, lang, duration: isFinite(v.duration) ? v.duration : 0 };
+    useLyrics(mine, data);
+  }
+
+  function useLyrics(mine, data) {
     mine.looking = false;
-    mine.offset = saved || 0;
     mine.lyrics = data && data.lines ? data : null;
     ui.root.classList.remove('seeking');
     setLines(mine.lyrics);
     applyView();
+  }
+
+  // ---------- Which words ----------
+  const id = (c) => 'cc:' + c.lang + (c.kind ? ':' + c.kind : '');
+  const base = (l) => String(l || '').split('-')[0].toLowerCase();
+  // YouTube labels automatic captions with the language it hears, which is the best hint there is
+  function songLanguage(cc, tries) {
+    const heard = cc.find((c) => c.kind === 'asr');
+    if (heard) return base(heard.lang);
+    const title = tries.map((t) => t.title).join(' '), has = langOf(title);
+    if (has !== 'latin') return has;
+    return isRomaji(tries[0].title) && /\b(no|wa|ga|wo|ni|de|mo|kara|made)\b/i.test(tries[0].title) ? 'ja' : '';
+  }
+  // The song's own language first, then languages the listener reads, then what YouTube heard
+  function pickCaptions(cc, lang) {
+    const mine = [...new Set([...navigator.languages.map(base), 'vi', 'en'])], made = cc.filter((c) => c.kind !== 'asr');
+    const out = made.filter((c) => base(c.lang) === lang);
+    for (const l of mine) out.push(...made.filter((c) => base(c.lang) === l && !out.includes(c)));
+    if (!lang && made.length === 1 && !out.length) out.push(made[0]);
+    return [...out, ...cc.filter((c) => c.kind === 'asr')].slice(0, 5);
+  }
+  function captions(mine, c) {
+    return new Promise((done) => {
+      const end = (r) => { clearTimeout(timer); document.removeEventListener('gocnhac:caption', hear); done(r); };
+      const timer = setTimeout(() => end(null), 6500);
+      const hear = (e) => {
+        let m; try { m = JSON.parse(e.detail); } catch { return; }
+        if (m.vid !== mine.vid || m.lang !== c.lang || (m.kind || '') !== (c.kind || '')) return;
+        const v = video(), lines = tidy(parseCaptions(m.body, c.kind === 'asr'), v ? v.duration : 0);
+        end(lines && { lines, synced: true, from: 'YouTube', id: id(c) });
+      };
+      document.addEventListener('gocnhac:caption', hear);
+      send({ do: 'caption', vid: mine.vid, lang: c.lang, kind: c.kind });
+    });
+  }
+  const sourceName = (k) => {
+    if (k === 'match') return 'Synced lyrics';
+    const [, l, auto] = k.split(':');
+    let n = l; try { n = new Intl.DisplayNames(['en'], { type: 'language' }).of(l); } catch {}
+    return `YouTube captions, ${n}${auto ? ' (automatic)' : ''}`;
+  };
+  // S: when the words are wrong, try the next source and remember the choice for this video
+  async function nextSource() {
+    const mine = track;
+    if (!mine || mine.looking) return;
+    if (mine.sources.length < 2) return toast('No other lyrics for this song');
+    const at = mine.sources.findIndex((x) => mine.lyrics && x.id === mine.lyrics.id);
+    mine.looking = true;
+    ui.root.classList.add('seeking');
+    for (let i = 1; i <= mine.sources.length; i++) {
+      const x = mine.sources[(at + i + mine.sources.length) % mine.sources.length];
+      let data = x.data || (x.cc ? await captions(mine, x.cc) : await ask({ ask: 'lyrics', vid: mine.vid, want: mine.want }));
+      if (mine !== track) return;
+      if (data && data.lines) {
+        x.data = data = { ...data, id: x.id };
+        store.set('from:' + mine.vid, x.id);
+        useLyrics(mine, data);
+        return toast(sourceName(x.id));
+      }
+    }
+    useLyrics(mine, mine.lyrics);
   }
 
   const loadImage = (src) => new Promise((ok) => { const i = new Image(); i.onload = () => ok(i); i.onerror = () => ok(null); i.src = src; });
@@ -295,15 +374,21 @@
   }
 
   const beside = () => !cinema && ui.root.dataset.view !== 'solo';
+  // The part of the video that is picture, without black bars baked into it
+  const frameOf = (v) => { const w = v.videoWidth, h = v.videoHeight, c = track.crop; return c ? [c[0] * w, c[1] * h, c[2] * w, c[3] * h] : [0, 0, w, h]; };
+  const fills = () => track.wide && track.ratio >= (innerWidth / innerHeight) * 0.86;
   // How large the poster may be: never stretched further than its pixels can bear
   function posterBox() {
-    const W = innerWidth, H = innerHeight, r = dpr();
+    const W = innerWidth, H = innerHeight, r = dpr(), v = video();
+    let w, px;
     if (track.wide) {
-      const w = Math.max(W, H * track.ratio), px = Math.max(video().videoWidth || 0, track.img ? track.img.naturalWidth : 1280), k = clamp((px * 2.1) / (w * r), 0.5, 1);
-      return { w: w * k, h: (w * k) / track.ratio, x: beside() || k === 1 ? 0 : (W - w * k) / 2, y: 0, k };
-    }
-    const src = still(), k = clamp(((src ? square(src)[2] : 720) * 1.75) / (H * r), 0.5, 1), s = H * k;
-    return { w: s, h: s, x: beside() ? 0 : (W - s) / 2, y: beside() ? 0 : (H - s) * 0.3, k };
+      w = fills() ? Math.max(W, H * track.ratio) : H * track.ratio;
+      px = Math.max(v.videoWidth || 0, track.img ? track.img.naturalWidth : 1280) * (track.crop ? track.crop[2] : 1) * 2.1;
+    } else { w = H; const src = still(); px = (src ? square(src)[2] : 720) * 1.75; }
+    const k = clamp(px / (w * r), 0.5, 1), h = (w * k) / (track.wide ? track.ratio : 1);
+    w *= k;
+    // Beside the lyrics, the middle of the picture moves to the middle of the free half
+    return { w, h, k, x: beside() ? Math.min(0, W * 0.285 - w / 2) : (W - w) / 2, y: beside() ? 0 : (H - h) * 0.3 };
   }
 
   // Covers too small to fill the screen cleanly stay in the square frame, whatever the setting
@@ -313,17 +398,19 @@
     const b = posterBox(), s = ui.poster.style, v = video();
     let c = ui.poster.lastElementChild;
     if (!c || c.dataset.old) { c = el('canvas'); ui.poster.append(c); }
-    const w = Math.round(track.wide ? Math.min(b.w * dpr(), v.videoWidth || 1280, 1600) : b.w * dpr()), h = Math.round((w * b.h) / b.w);
+    const w = Math.round(track.wide ? Math.min(b.w * dpr(), frameOf(v)[2] || 1280, 1600) : b.w * dpr()), h = Math.round((w * b.h) / b.w);
     if (!live) { s.width = b.w + 'px'; s.height = b.h + 'px'; s.transform = `translate(${b.x}px, ${b.y}px)`; }
     if (c.width !== w || c.height !== h) { c.width = w; c.height = h; }
     const x = c.getContext('2d'), pic = track.wide ? v : sharp(w);
     if (!pic || (pic === v && v.readyState < 2)) return;
     x.globalCompositeOperation = 'copy';
-    try { x.drawImage(pic, 0, 0, w, h); } catch { return; }
+    try { if (pic === v) x.drawImage(v, ...frameOf(v), 0, 0, w, h); else x.drawImage(pic, 0, 0, w, h); } catch { return; }
     x.globalCompositeOperation = 'source-over';
-    melt(x, 0, h * (cinema ? 0.46 : 0.32), 0, h * (cinema ? 0.98 : 0.84), w, h);
-    if (beside()) melt(x, w * (track.wide ? 0.24 : 0.56), 0, w * (track.wide ? 0.84 : 1), 0, w, h);
-    else if (!track.wide || b.k < 1) { melt(x, w * 0.6, 0, w, 0, w, h); melt(x, w * 0.4, 0, 0, 0, w, h); if (b.k < 0.97) melt(x, 0, h * 0.2, 0, 0, w, h); }
+    const at = (vw) => ((innerWidth * vw - b.x) / b.w) * w;
+    const down = innerHeight / b.h;
+    melt(x, 0, h * down * (cinema ? 0.4 : 0.32), 0, h * Math.min(1, down * (cinema ? 0.8 : 0.84)), w, h);
+    if (beside()) melt(x, at(0.3), 0, Math.min(w, at(0.6)), 0, w, h);
+    else if (!fills() || b.k < 1) { melt(x, w * 0.6, 0, w, 0, w, h); melt(x, w * 0.4, 0, 0, 0, w, h); if (b.y > 4) melt(x, 0, h * 0.2, 0, 0, w, h); }
   }
 
   function drawCover() {
@@ -331,17 +418,22 @@
     if (!c || c.dataset.old) { c = el('canvas'); ui.plate.append(c); }
     const v = video(), box = ui.plate.clientWidth;
     if (!box) return;
-    const full = Math.round(box * dpr()), w = track.wide ? Math.min(full, v.videoWidth || 1280) : full, h = Math.round((w * ui.plate.clientHeight) / box);
+    const full = Math.round(box * dpr()), w = track.wide ? Math.min(full, frameOf(v)[2] || 1280) : full, h = Math.round((w * ui.plate.clientHeight) / box);
     if (c.width !== w || c.height !== h) { c.width = w; c.height = h; }
     const pic = track.wide ? v : sharp(w);
     if (!pic || (pic === v && v.readyState < 2)) return;
     const x = c.getContext('2d');
     x.imageSmoothingQuality = 'high';
-    try { x.drawImage(pic, 0, 0, w, h); } catch {}
+    try { if (pic === v) x.drawImage(v, ...frameOf(v), 0, 0, w, h); else x.drawImage(pic, 0, 0, w, h); } catch {}
   }
   function drawArt(live) {
     if (!track || !open) return;
     if (ui.root.dataset.look === 'cover') drawCover(); else drawPoster(live);
+  }
+
+  function shape() {
+    ui.root.style.setProperty('--ar', track.wide ? clamp(track.ratio, 0.6, 2.4) : 1);
+    ui.root.classList.toggle('wide', track.wide && track.ratio > 1.1);
   }
 
   // Leaves the old picture on top and lets it fade
@@ -354,24 +446,56 @@
     c.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 800, delay: 180, easing: 'ease', fill: 'both' }).onfinish = () => c.remove();
   }
 
-  // A video that is only a still picture gets redrawn once a second instead of on every frame
-  let probe = null, lastLook = null, sameFor = 0, lastLive = 0, lastProbe = 0;
-  function drawLive(now, v) {
+  // Once a second, a tiny copy of the frame answers two questions:
+  // is this video only a still picture, and does it have black bars baked in?
+  const PW = 96, PH = 54;
+  let probe = null, lastLook = null, sameFor = 0, lastLive = 0, lastProbe = 0, bars = '', barsFor = 0;
+  function drawLive(now, v, away) {
     if (!track.wide || v.paused || v.readyState < 2) return;
     if (now - lastProbe > 900) {
       lastProbe = now;
-      probe = probe || el('canvas', { width: 16, height: 9 }).getContext('2d', { willReadFrequently: true });
+      probe = probe || el('canvas', { width: PW, height: PH }).getContext('2d', { willReadFrequently: true });
       try {
-        probe.drawImage(v, 0, 0, 16, 9);
-        const d = probe.getImageData(0, 0, 16, 9).data;
-        const change = lastLook ? d.reduce((a, b, i) => a + Math.abs(b - lastLook[i]), 0) / d.length : 99;
+        probe.drawImage(v, 0, 0, PW, PH);
+        const d = probe.getImageData(0, 0, PW, PH).data;
+        let change = 99;
+        if (lastLook) { change = 0; for (let i = 0; i < d.length; i += 16) change += Math.abs(d[i] - lastLook[i]); change /= d.length / 16; }
         sameFor = change < 0.8 ? sameFor + 1 : 0;
         lastLook = d;
+        findBars(d);
       } catch { sameFor = 0; }
     }
-    if (now - lastLive < (sameFor > 3 ? 1000 : 32)) return;
+    if (now - lastLive < (sameFor > 3 ? 1000 : away ? 64 : 32)) return;
     lastLive = now;
     drawArt(true);
+  }
+  function findBars(d) {
+    const lit = (x, y) => { const i = (y * PW + x) * 4; return Math.max(d[i], d[i + 1], d[i + 2]) > 26; };
+    const column = (x) => { for (let y = 4; y < PH - 4; y++) if (lit(x, y)) return true; return false; };
+    const row = (y) => { for (let x = 4; x < PW - 4; x++) if (lit(x, y)) return true; return false; };
+    let l = 0, r = 0, t = 0, b = 0;
+    while (l < PW / 3 && !column(l)) l++;
+    while (r < PW / 3 && !column(PW - 1 - r)) r++;
+    while (t < PH / 3 && !row(t)) t++;
+    while (b < PH / 3 && !row(PH - 1 - b)) b++;
+    if (l >= PW / 3 || t >= PH / 3) return;           // a dark scene says nothing
+    const sides = l >= 4 && Math.abs(l - r) <= 2 ? Math.max(l, r) : 0, ends = t >= 3 && Math.abs(t - b) <= 1 ? Math.max(t, b) : 0;
+    const found = sides + ',' + ends, c = track.crop;
+    // Picture where a bar was: drop the crop at once. A new bar has to stay for three looks.
+    if (c && (sides < c.sides - 1 || ends < c.ends - 1)) return cropTo(null);
+    barsFor = found === bars ? barsFor + 1 : 0;
+    bars = found;
+    if (barsFor === 2 && (sides || ends) && (!c || c.sides !== sides || c.ends !== ends)) {
+      const crop = [sides / PW, ends / PH, 1 - (2 * sides) / PW, 1 - (2 * ends) / PH];
+      cropTo(Object.assign(crop, { sides, ends }));
+    }
+  }
+  function cropTo(crop) {
+    fadeOld(ui.root.dataset.look === 'cover' ? ui.plate : ui.poster);
+    track.crop = crop;
+    track.ratio = track.natural * (crop ? crop[2] / crop[3] : 1);
+    shape();
+    applyView();
   }
 
   // ---------- Layout ----------
@@ -395,6 +519,7 @@
     requestAnimationFrame(() => drawArt());
   }
   function relayout() {
+    if (ui.root.dataset.view === 'queue') fadeRows();
     for (const l of lines) l.h = 0;
     if (track && ui.root.dataset.look !== shown()) return applyView();
     drawArt();
@@ -420,6 +545,12 @@
     store.set('look', look);
     applyView();
     if (look !== shown()) toast('This cover is too small for a poster');
+  }
+  function toggleMoving() {
+    moving = !moving;
+    store.set('moving', moving);
+    if (moving) beat.attach(video()); else beat.close();
+    toast(moving ? 'Moving with the music' : 'Still background');
   }
   function toggleSubs() {
     if (!lines.some((l) => l.sub)) return toast('No romanized reading for this song');
@@ -504,6 +635,7 @@
     const all = data.lines.map((l) => l.text).join('');
     const lang = track.lang = /[\u3040-\u30ff]/.test(all) ? 'ja' : /[\uac00-\ud7af]/.test(all) ? 'ko' : /[\u3400-\u9fff]/.test(all) ? 'zh' : /[ăđơưạảấầẩẫậắằẳẵặẹẻẽếềểễệỉịọỏốồổỗộớờởỡợụủứừửữựỳỵỷỹ]/i.test(all) ? 'vi' : '';
     lines = data.lines.map((l) => {
+      if (l.sub && lang === 'ja') l = { ...l, sub: joinRomaji(l.text, l.sub) };
       if (l.rest) return { ...l, node: el('div', { class: 'line rest' }, el('b'), el('b'), el('b')) };
       const words = (l.words || []).map((w) => ({ ...w, p: -1, node: el('span', { class: 'w' }, w.s) }));
       const node = el(data.synced ? 'button' : 'p', { class: 'line', lang }, ...(words.length ? wordNodes(words) : [l.text]), l.sub ? el('small', {}, l.sub) : null);
@@ -569,7 +701,7 @@
       const k = clamp((now - l.t) / (l.end - l.t), 0, 1) * 3;
       [...l.node.children].forEach((b, n) => { const o = (0.26 + 0.74 * clamp(k - n, 0, 1)).toFixed(2); if (b.style.opacity !== o) b.style.opacity = o; });
       l.node.classList.toggle('ending', l.end - now < 0.55);
-    } else for (const w of l.words || []) {
+    } else if (!ui.away) for (const w of l.words || []) {
       const p = Math.round(clamp((now - w.t) / Math.max(0.05, w.d), 0, 1) * 100);
       if (p === w.p) continue;
       w.p = p;
@@ -582,33 +714,46 @@
   // ---------- Up next ----------
   function readQueue() {
     const out = [], seen = new Set([page.vid]);
-    const add = (a, title, by) => {
+    const add = (a, title, by, all) => {
       let id;
-      try { id = new URL(a.href).searchParams.get('v'); } catch { return; }
+      try { const u = new URL(a.href).searchParams; id = u.get('start_radio') ? '' : u.get('v'); } catch { return; }
       title = (title || '').trim();
       if (!id || !title || seen.has(id)) return;
       seen.add(id);
-      out.push({ a, id, title, by: (by || '').trim().replace(/\s*-\s*Topic$/, '') });
+      out.push({ a, id, title, album: /-\s*Topic\s*$/.test(by || ''), by: (by || '').trim().replace(/\s*-\s*Topic$/, ''), time: (all.match(/(?:\d{1,2}:)?\d{1,2}:\d{2}(?!\d)/) || [''])[0] });
     };
     const read = (r, s) => { const n = r && $(s, r); return n ? n.textContent : ''; };
     const panel = [...document.querySelectorAll('ytd-watch-flexy ytd-playlist-panel-video-renderer')];
     if (page.listSize && panel.length) {
       const here = panel.findIndex((x) => x.hasAttribute('selected'));
-      for (const r of panel.slice(here + 1)) { const a = $('a[href*="/watch"]', r); if (a) add(a, read(r, '#video-title'), read(r, '#byline')); }
+      for (const r of panel.slice(here + 1)) { const a = $('a[href*="/watch"]', r); if (a) add(a, read(r, '#video-title'), read(r, '#byline'), r.textContent); }
     }
     for (const a of document.querySelectorAll('#secondary a[href*="/watch?v="], #related a[href*="/watch?v="]')) {
       const r = a.closest('yt-lockup-view-model, ytd-compact-video-renderer');
-      if (r) add(a, read(r, 'h3') || read(r, '#video-title'), read(r, '[class*="metadata-text"]') || read(r, '#channel-name #text'));
+      if (r) add(a, read(r, 'h3') || read(r, '#video-title'), read(r, '[class*="metadata-text"]') || read(r, '#channel-name #text'), r.textContent);
     }
     return out.slice(0, 30);
   }
+  const picture = (q) => el('span', { class: q.album ? 'pic album' : 'pic' }, el('img', { src: `https://i.ytimg.com/vi/${q.id}/mqdefault.jpg`, alt: '', loading: 'lazy', decoding: 'async' }), icon(I.play));
   function fillQueue() {
     if (pref !== 'queue') { ui.rows.replaceChildren(); return; }
     const items = readQueue();
-    ui.rows.replaceChildren(...(items.length ? items.map((q) =>
-      el('button', { type: 'button', class: 'row', on: { click: () => q.a.click() } },
-        el('img', { src: `https://i.ytimg.com/vi/${q.id}/mqdefault.jpg`, alt: '', loading: 'lazy' }),
-        el('div', {}, el('p', {}, q.title), el('p', {}, q.by)))) : [el('p', { class: 'empty' }, 'YouTube has no suggestions yet. Open this list again in a few seconds.')]));
+    if (!items.length) { ui.rows.replaceChildren(el('p', { class: 'empty' }, 'YouTube has no suggestions yet. Open this list again in a few seconds.')); return; }
+    ui.rows.replaceChildren(...items.map((q, i) => {
+      const row = el('button', { type: 'button', class: i ? 'row' : 'row first', on: { click: () => q.a.click() } }, picture(q), el('span', { class: 'what' }, el('b', {}, q.title), el('small', {}, q.by)), el('time', {}, q.time));
+      if (i < 12 && !calm.matches) row.animate([{ opacity: 0, transform: 'translateY(14px)' }, { opacity: 1, transform: 'none' }], { duration: 520, delay: 60 + i * 34, easing: GLIDE, fill: 'backwards' });
+      return row;
+    }));
+    ui.rows.scrollTop = 0;
+    requestAnimationFrame(fadeRows);
+  }
+  // Rows dim towards the edges of the list; set only while it scrolls
+  function fadeRows() {
+    const H = ui.rows.clientHeight, top = ui.rows.scrollTop;
+    for (const r of ui.rows.children) {
+      const mid = r.offsetTop - top + r.offsetHeight / 2;
+      r.style.setProperty('--o', (top > 4 ? smooth(-10, H * 0.1, mid) : 1) * (1 - smooth(H * 0.8, H * 1.02, mid)));
+    }
   }
 
   // ---------- Controls ----------
@@ -677,18 +822,24 @@
   }
 
   // ---------- Every frame ----------
+  // Three gears. In front of you: 30 frames a second, moving with the music.
+  // Another window in front, a game for instance: lyrics and video go on, the light stands still.
+  // Hidden or minimised: the browser stops calling this at all.
   function frame(now) {
     if (!open) return;
     raf = requestAnimationFrame(frame);
-    if (now - lastTick < 30) return;
+    const away = !document.hasFocus(), gap = now - lastTick;
+    if (gap < (away ? (track && track.wide ? 62 : 150) : 30)) return;
+    lastTick = now;
     const v = video();
     if (!v || ui.root.style.display === 'none') return;
-    const beat = now - lastTick;
-    lastTick = now;
-    slow += beat;
-    // The light moves so slowly that 20 frames a second look the same as 60
-    if (slow > 46) { slow = 0; bg.draw(now, !v.paused, calm.matches, cinema ? 0.62 : 1); breathe(now, v.paused); }
-    if (track) { drawLive(now, v); followLyrics(v.currentTime); }
+    const dance = moving && !away && !v.paused && !calm.matches;
+    beat.rest(!dance);
+    beat.read();
+    if (away !== ui.away) { ui.away = away; ui.root.classList.toggle('away', away); }
+    slow += gap;
+    if (!away && slow > (dance && beat.out.live ? 0 : 46)) { slow = 0; bg.draw(now, !v.paused, calm.matches, cinema ? 0.62 : 1, beat.out); breathe(now, v.paused); }
+    if (track) { drawLive(now, v, away); followLyrics(v.currentTime); }
     if (!dragging && v.duration && isFinite(v.duration)) {
       fill(ui.seek, Math.round((v.currentTime / v.duration) * 1000), 1000);
       const a = clock(v.currentTime), b = '-' + clock(v.duration - v.currentTime);
@@ -702,9 +853,10 @@
     if (calm.matches) return;
     lung += ((paused ? 0 : 1) - lung) * 0.06;
     if (lung < 0.004) return;
-    const k = lung * (0.5 - 0.5 * Math.cos(now / 1400));
+    // With sound to follow, the picture leans on the bass instead of breathing on its own
+    const k = beat.out.live && moving ? lung * beat.out.bass : lung * (0.5 - 0.5 * Math.cos(now / 1400));
     if (ui.root.dataset.look !== 'cover') ui.poster.style.scale = (1 + 0.009 * k).toFixed(5);
-    else ui.halo.style.scale = (1 + 0.06 * k).toFixed(4);
+    else ui.halo.style.scale = (1 + 0.08 * k).toFixed(4);
   }
 
   function nudge(d) {
@@ -722,7 +874,7 @@
     if ((e.key === ' ' || e.key === 'Enter') && at && at.tagName === 'BUTTON' && at.matches(':focus-visible')) { e.stopImmediatePropagation(); return; }
     const act = {
       ' ': togglePlay, k: togglePlay, Escape: () => (cinema ? leaveCinema() : hide()), f: toggleFull, n: () => send({ do: 'next' }), p: goPrev,
-      l: () => setView('lyrics'), q: () => setView('queue'), r: toggleRepeat, v: switchLook, c: toggleCinema, i: toggleMini, t: toggleSubs,
+      l: () => setView('lyrics'), q: () => setView('queue'), r: toggleRepeat, s: nextSource, b: toggleMoving, v: switchLook, c: toggleCinema, i: toggleMini, t: toggleSubs,
       m: () => send({ do: 'volume', to: page.volume && !page.muted ? 0 : 60 }),
       ArrowLeft: () => seekTo(v.currentTime - 5), ArrowRight: () => seekTo(v.currentTime + 5),
       ArrowUp: () => send({ do: 'volume', to: page.volume + 5 }), ArrowDown: () => send({ do: 'volume', to: page.volume - 5 }),
@@ -744,7 +896,7 @@
   }
 
   chrome.runtime.onMessage.addListener((m) => { if (m.ask === 'toggle') toggle(); });
-  for (const [k, set] of [['view', (v) => { pref = v; }], ['look', (v) => { look = v; }], ['subs', (v) => { subs = v; }]]) store.get(k).then((v) => { if (v != null) set(v); });
+  for (const [k, set] of [['view', (v) => { pref = v; }], ['look', (v) => { look = v; }], ['subs', (v) => { subs = v; }], ['moving', (v) => { moving = v; }]]) store.get(k).then((v) => { if (v != null) set(v); });
   document.addEventListener('yt-navigate-finish', () => { addButton(); if (open && !onWatch()) hide(); });
   setInterval(addButton, 2000);
   addButton();
