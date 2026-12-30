@@ -1,0 +1,751 @@
+// Listening Room: a now-playing screen over YouTube's watch page. YouTube keeps playing; this only shows and steers it.
+(() => {
+  if (window.__gocnhac) return;
+  window.__gocnhac = true;
+
+  const { readTitle, el, icon, I, clock, crisp, light, mini: Mini } = self.GocNhac;
+  const $ = (s, r = document) => r.querySelector(s);
+  const clamp = (x, a, b) => Math.min(b, Math.max(a, x));
+  const smooth = (a, b, x) => { x = clamp((x - a) / (b - a), 0, 1); return x * x * (3 - 2 * x); };
+  const calm = matchMedia('(prefers-reduced-motion: reduce)');
+  const GLIDE = 'cubic-bezier(.22,1,.3,1)';
+  const onWatch = () => location.pathname === '/watch';
+  const video = () => $('#movie_player video.html5-main-video') || $('#movie_player video') || $('video');
+  const adOn = () => !!$('#movie_player.ad-showing');
+  const send = (cmd) => document.dispatchEvent(new CustomEvent('gocnhac:cmd', { detail: JSON.stringify(cmd) }));
+  const ask = (m) => { try { return chrome.runtime.sendMessage(m).catch(() => null); } catch { return Promise.resolve(null); } };
+  const store = {
+    get: async (k) => { try { return (await chrome.storage.local.get(k))[k]; } catch { return undefined; } },
+    set: (k, v) => { try { chrome.storage.local.set({ [k]: v }); } catch {} }
+  };
+  const text = (url) => fetch(chrome.runtime.getURL(url)).then((r) => r.text());
+
+  // ---------- State ----------
+  let ui = null, bg = null, mini = null, fonts = [];
+  let open = false, raf = 0, poll = 0, idleTimer = 0, toastTimer = 0, cardTimer = 0, freeTimer = 0, dimmed = '';
+  let look = 'poster';          // cover | poster
+  let cinema = false, cinemaFull = false;
+  let pref = 'lyrics';          // what the listener wants beside the art: lyrics | queue | solo
+  let subs = false;             // romanized reading under each line
+  let page = {};                // last answer from page.js
+  let track = null;             // the song on screen
+  let lines = [], active = -2, free = 0, dragging = false, volDrag = false, lastTick = 0;
+
+  // ---------- Building the screen ----------
+  async function build() {
+    const host = el('div', { id: 'gocnhac' }), shadow = host.attachShadow({ mode: 'open' });
+    const css = await text('overlay.css');
+    const n = {};
+    const btn = (key, label, hint, ic, fn, line) => (n[key] = el('button', { type: 'button', ariaLabel: label, data: hint ? { tip: label, key: hint } : {}, on: { click: fn } }, icon(ic, line)));
+    const range = (key, label, max, input, change) => (n[key] = el('input', { type: 'range', min: 0, max, value: 0, ariaLabel: label, on: { input, change } }));
+
+    n.bg = el('canvas', { class: 'bg' });
+    n.grain = el('div', { class: 'grain' });
+    n.poster = el('div', { class: 'poster' });
+    n.halo = el('canvas', { class: 'halo', width: 128, height: 128 });
+    n.plate = el('div', { class: 'plate' });
+    n.art = el('div', { class: 'art' }, n.halo, n.plate);
+    n.title = el('p', { class: 'title' });
+    n.artist = el('p', { class: 'artist' });
+    n.past = el('span', {}, '0:00');
+    n.left = el('span', {}, '-0:00');
+    n.peek = el('span', { class: 'peek' });
+    range('seek', 'Seek', 1000, onSeekInput, onSeekDone);
+    range('volume', 'Volume', 100, onVolume, () => { volDrag = false; });
+    n.scrub = el('div', { class: 'scrub', on: { pointermove: onPeek, pointerleave: () => n.scrub.classList.remove('over') } }, n.peek, n.seek, el('div', { class: 'times' }, n.past, n.left));
+    btn('prev', 'Previous', '', I.prev, goPrev);
+    btn('play', 'Play', '', I.play, togglePlay);
+    n.play.className = 'play';
+    n.play.append(icon(I.pause));
+    btn('next', 'Next', '', I.next, () => send({ do: 'next' }));
+    const loud = icon(I.loud);
+    loud.append(icon(I.waves, 1.8).firstChild);
+
+    n.lyrics = el('div', { class: 'side lyrics', on: { wheel: onWheel } });
+    n.rows = el('div', { class: 'rows' });
+    n.queue = el('div', { class: 'side queue' }, el('h2', {}, 'Up next'), n.rows);
+    n.caption = el('div', { class: 'caption' });
+    n.cardTitle = el('h1');
+    n.cardArtist = el('p');
+    n.card = el('div', { class: 'card' }, n.cardTitle, n.cardArtist);
+    n.toast = el('div', { class: 'toast', role: 'status' });
+    n.now = el('div', { class: 'now' }, n.art, el('div', { class: 'info' }, n.title, n.artist), n.scrub,
+      el('div', { class: 'transport' }, n.prev, n.play, n.next),
+      el('div', { class: 'vol' }, el('i', {}, icon(I.quiet)), n.volume, el('i', {}, loud)));
+
+    n.root = el('div', { class: 'root', tabIndex: -1, role: 'dialog', ariaLabel: 'Listening Room', data: { view: 'solo', look }, on: { pointermove: wake, pointerdown: wake } },
+      n.bg, n.poster, n.grain, n.card, n.caption, n.lyrics, n.queue, n.now,
+      el('div', { class: 'corner top' },
+        btn('miniBtn', 'Mini player', 'I', I.mini, toggleMini, 1.8),
+        btn('cinemaBtn', 'Cinema', 'C', I.cinema, toggleCinema, 1.8),
+        btn('closeBtn', 'Close', 'Esc', I.close, hide, 1.9)),
+      el('div', { class: 'corner dock' },
+        btn('lookBtn', 'Cover or poster', 'V', I.look, switchLook, 1.8),
+        btn('repeat', 'Repeat', 'R', I.repeat, toggleRepeat, 1.8),
+        btn('roman', 'Romanized', 'T', I.roman, toggleSubs, 1.7),
+        btn('lyricsBtn', 'Lyrics', 'L', I.lyrics, () => setView('lyrics'), 1.8),
+        btn('queueBtn', 'Up next', 'Q', I.queue, () => setView('queue'), 2)),
+      n.toast);
+    if (!Mini.supported && !document.pictureInPictureEnabled) n.miniBtn.hidden = true;
+    shadow.append(el('style', {}, css), n.root);
+    n.host = host;
+    ui = n;
+    bg = light(n.bg);
+    const g = el('canvas', { width: 128, height: 128 }), x = g.getContext('2d'), d = x.createImageData(128, 128);
+    for (let i = 0; i < d.data.length; i += 4) { d.data[i] = d.data[i + 1] = d.data[i + 2] = Math.random() * 255; d.data[i + 3] = 255; }
+    x.putImageData(d, 0, 0);
+    n.grain.style.backgroundImage = `url(${g.toDataURL()})`;
+    loadFonts();
+  }
+
+  function loadFonts() {
+    for (const [family, weight, file] of [['GN Display', '700', 'InterDisplay-Bold'], ['GN Display', '600', 'InterDisplay-SemiBold'], ['GN Inter', '500', 'Inter-Medium']]) {
+      fetch(chrome.runtime.getURL(`fonts/${file}.woff`)).then((r) => r.arrayBuffer()).then((data) => {
+        fonts.push({ family, weight, data });
+        return new FontFace(family, data, { weight }).load();
+      }).then((f) => { document.fonts.add(f); if (open) relayout(); }).catch(() => {});
+    }
+  }
+
+  // ---------- Opening and closing ----------
+  let building = false;
+  async function show() {
+    if (open || building || !onWatch() || !video()) return;
+    if (!ui) { building = true; await build(); building = false; }
+    if (document.fullscreenElement) { try { await document.exitFullscreen(); } catch {} }
+    open = true;
+    document.documentElement.append(ui.host);
+    dimmed = document.documentElement.style.overflow;
+    document.documentElement.style.overflow = 'hidden';
+    ui.root.focus({ preventScroll: true });
+    addEventListener('resize', onResize);
+    const from = video().getBoundingClientRect();
+    send({ do: 'state' });
+    startPoll();
+    if (track) applyView();
+    raf = requestAnimationFrame(frame);
+    syncPlay();
+    wake();
+    requestAnimationFrame(() => { ui.root.classList.add('show'); fly(from, false); });
+  }
+
+  function hide() {
+    if (!open) return;
+    if (cinema) leaveCinema();
+    open = false;
+    cancelAnimationFrame(raf);
+    for (const t of [idleTimer, freeTimer, cardTimer, toastTimer, sharpTimer]) clearTimeout(t);
+    removeEventListener('resize', onResize);
+    if (!mini) stopPoll();
+    ui.root.classList.remove('show', 'idle');
+    document.documentElement.style.overflow = dimmed;
+    if (document.fullscreenElement === ui.host) document.exitFullscreen().catch(() => {});
+    if (video()) fly(video().getBoundingClientRect(), true);
+    setTimeout(() => { if (!open) ui.host.remove(); }, 300);
+  }
+  const toggle = () => (open ? hide() : show());
+  const startPoll = () => { if (!poll) poll = setInterval(() => send({ do: 'state' }), 500); };
+  const stopPoll = () => { clearInterval(poll); poll = 0; };
+
+  // The picture travels from YouTube's player to its place here, and back again
+  function fly(box, back) {
+    if (calm.matches || !box.width || box.bottom < 0) return;
+    const n = ui.root.dataset.look === 'cover' ? ui.art : ui.poster, to = n.getBoundingClientRect();
+    if (!to.width) return;
+    const k = Math.min(box.width / to.width, box.height / to.height);
+    const away = { transform: `translate(${box.left + box.width / 2 - to.left - to.width / 2}px, ${box.top + box.height / 2 - to.top - to.height / 2}px) scale(${k})` };
+    const home = { transform: 'translate(0px, 0px) scale(1)' };
+    n.animate(back ? [home, away] : [away, home], { duration: back ? 280 : 740, easing: back ? 'ease-in' : GLIDE, composite: 'add' });
+  }
+
+  function wake() {
+    ui.root.classList.remove('idle');
+    clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => open && !dragging && ui.root.classList.add('idle'), cinema ? 2200 : 3600);
+  }
+  function toast(t) {
+    ui.toast.textContent = t;
+    ui.toast.classList.add('on');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => ui.toast.classList.remove('on'), 1700);
+  }
+  let resizing = 0;
+  const onResize = () => { clearTimeout(resizing); resizing = setTimeout(() => open && relayout(), 90); };
+
+  // ---------- The song ----------
+  document.addEventListener('gocnhac:state', (e) => {
+    try { page = JSON.parse(e.detail); } catch { return; }
+    if (!open && !mini) return;
+    if (open && !onWatch()) hide();
+    const ad = adOn();
+    // During an ad the screen goes back to YouTube, and returns on its own afterwards
+    if (open) ui.root.style.display = ad ? 'none' : '';
+    const v = video();
+    if (ad || !v) return;
+    if (open) {
+      if (!volDrag) fill(ui.volume, page.muted ? 0 : page.volume, 100);
+      ui.repeat.setAttribute('aria-pressed', String(!!v.loop));
+    }
+    if (page.vid && (!track || track.vid !== page.vid) && v.readyState >= 1) setTrack(v);
+  });
+
+  async function setTrack(v) {
+    const vid = page.vid, first = !track, ratio = v.videoWidth / v.videoHeight || 16 / 9;
+    const { tries, show: name } = readTitle(page.title, page.author, page.media);
+    const mine = track = { vid, title: name.title, artist: name.artist, wide: !(/-\s*Topic$/i.test(page.author) || Math.abs(ratio - 1) < 0.08), ratio, lyrics: null, offset: 0, looking: true, made: new Map() };
+
+    if (!first) { fadeOld(ui.plate); fadeOld(ui.poster); }
+    for (const [i, [n, t]] of [[ui.title, name.title], [ui.artist, name.artist]].entries()) {
+      n.textContent = n.title = t;
+      if (!first && open) n.animate([{ opacity: 0, transform: 'translateY(8px)' }, { opacity: 1, transform: 'none' }], { duration: 520, delay: 120 + i * 60, easing: GLIDE, fill: 'backwards' });
+    }
+    if (mini) mini.song(name.title, name.artist);
+    ui.root.style.setProperty('--ar', mine.wide ? clamp(ratio, 0.6, 2.4) : 1);
+    ui.root.classList.toggle('wide', mine.wide && ratio > 1.1);
+    ui.root.classList.toggle('seeking', true);
+    setLines(null);
+    fillQueue();
+    // Hold the layout a moment: if the next song has lyrics too, nothing should jump
+    if (first) applyView(); else setTimeout(() => mine === track && applyView(), 2200);
+    if (cinema) showCard();
+
+    ask({ ask: 'cover', vid }).then(async (url) => {
+      const img = url ? await loadImage(url) : null;
+      if (mine !== track) return;
+      mine.img = img;
+      mine.made.clear();
+      const src = img || video(), look = bg.set(src, square(src));
+      mine.back = look.picture;
+      const h = ui.halo.getContext('2d'), g = h.createRadialGradient(64, 64, 30, 64, 64, 64);
+      for (const [at, a] of EASE) g.addColorStop(at, `rgba(0,0,0,${a})`);
+      h.globalCompositeOperation = 'copy';
+      h.drawImage(look.picture, 0, 0);
+      h.globalCompositeOperation = 'destination-in';
+      h.fillStyle = g;
+      h.fillRect(0, 0, 128, 128);
+      applyView();
+      if (mini) mini.art(miniArt(), mine.back);
+    });
+
+    const saved = await store.get('off:' + vid);
+    const data = page.live ? null : await ask({ ask: 'lyrics', vid, want: { tries, duration: isFinite(v.duration) ? v.duration : 0 } });
+    if (mine !== track) return;
+    mine.looking = false;
+    mine.offset = saved || 0;
+    mine.lyrics = data && data.lines ? data : null;
+    ui.root.classList.remove('seeking');
+    setLines(mine.lyrics);
+    applyView();
+  }
+
+  const loadImage = (src) => new Promise((ok) => { const i = new Image(); i.onload = () => ok(i); i.onerror = () => ok(null); i.src = src; });
+
+  // ---------- Artwork ----------
+  const sizeOf = (s) => [s.videoWidth || s.naturalWidth || s.width, s.videoHeight || s.naturalHeight || s.height];
+  // The middle square: album covers sit centred in YouTube's wide thumbnails
+  const square = (src) => { const [w, h] = sizeOf(src), s = Math.min(w, h); return [(w - s) / 2, (h - s) / 2, s, s]; };
+  const dpr = () => Math.min(devicePixelRatio || 1, 2);
+
+  // The sharpest picture at hand: usually the thumbnail, sometimes the video itself
+  function still() {
+    const v = video(), i = track.img;
+    if (!i) return v && v.readyState >= 2 ? v : null;
+    return v && v.readyState >= 2 && Math.abs(v.videoWidth / v.videoHeight - 1) < 0.08 && v.videoHeight > square(i)[2] * 1.3 ? v : i;
+  }
+  // Shows a plain enlargement at once, then swaps in the sharpened one when the browser is free.
+  // Sharpening happens once per size; skipping through songs never triggers it.
+  let sharpTimer = 0, wanted = new Map();
+  function sharp(px) {
+    const src = still(), mine = track;
+    if (!src) return null;
+    const key = (src === track.img ? 'i' : 'v') + px;
+    if (mine.made.has(key)) return mine.made.get(key);
+    const box = square(src), quick = el('canvas', { width: px, height: px }), x = quick.getContext('2d');
+    x.imageSmoothingQuality = 'high';
+    try { x.drawImage(src, ...box, 0, 0, px, px); } catch { return null; }
+    if (mine.made.size > 3) mine.made.clear();
+    if (px <= box[2] * 1.05) { mine.made.set(key, quick); return quick; }
+    if (wanted.mine !== mine) { wanted = new Map(); wanted.mine = mine; }
+    wanted.set(key, [src, box, px]);
+    clearTimeout(sharpTimer);
+    sharpTimer = setTimeout(() => requestIdleCallback(() => {
+      if (mine !== track) return;
+      for (const [k, [from, cut, size]] of wanted) mine.made.set(k, crisp(from, cut, size, size));
+      wanted.clear();
+      drawArt();
+    }, { timeout: 800 }), 350);
+    return quick;
+  }
+  const miniArt = () => {
+    if (!track.wide) return sharp(264) || track.back;
+    const c = el('canvas', { width: Math.round(264 * clamp(track.ratio, 0.6, 1.8)), height: 264 }), v = video();
+    try { c.getContext('2d').drawImage(track.img || v, 0, 0, c.width, c.height); } catch {}
+    return c;
+  };
+
+  const EASE = [[0, 1], [0.2, 0.92], [0.45, 0.66], [0.7, 0.3], [0.88, 0.07], [1, 0]];
+  // Fades an edge away inside the canvas itself, which costs nothing afterwards
+  function melt(x, x0, y0, x1, y1, w, h) {
+    const g = x.createLinearGradient(x0, y0, x1, y1);
+    for (const [at, a] of EASE) g.addColorStop(at, `rgba(0,0,0,${a})`);
+    x.globalCompositeOperation = 'destination-in';
+    x.fillStyle = g;
+    x.fillRect(0, 0, w, h);
+    x.globalCompositeOperation = 'source-over';
+  }
+
+  const beside = () => !cinema && ui.root.dataset.view !== 'solo';
+  // How large the poster may be: never stretched further than its pixels can bear
+  function posterBox() {
+    const W = innerWidth, H = innerHeight, r = dpr();
+    if (track.wide) {
+      const w = Math.max(W, H * track.ratio), px = Math.max(video().videoWidth || 0, track.img ? track.img.naturalWidth : 1280), k = clamp((px * 2.1) / (w * r), 0.5, 1);
+      return { w: w * k, h: (w * k) / track.ratio, x: beside() || k === 1 ? 0 : (W - w * k) / 2, y: 0, k };
+    }
+    const src = still(), k = clamp(((src ? square(src)[2] : 720) * 1.75) / (H * r), 0.5, 1), s = H * k;
+    return { w: s, h: s, x: beside() ? 0 : (W - s) / 2, y: beside() ? 0 : (H - s) * 0.3, k };
+  }
+
+  // Covers too small to fill the screen cleanly stay in the square frame, whatever the setting
+  const shown = () => (cinema ? 'cinema' : look === 'poster' && track && posterBox().k >= 0.7 ? 'poster' : 'cover');
+
+  function drawPoster(live) {
+    const b = posterBox(), s = ui.poster.style, v = video();
+    let c = ui.poster.lastElementChild;
+    if (!c || c.dataset.old) { c = el('canvas'); ui.poster.append(c); }
+    const w = Math.round(track.wide ? Math.min(b.w * dpr(), v.videoWidth || 1280, 1600) : b.w * dpr()), h = Math.round((w * b.h) / b.w);
+    if (!live) { s.width = b.w + 'px'; s.height = b.h + 'px'; s.transform = `translate(${b.x}px, ${b.y}px)`; }
+    if (c.width !== w || c.height !== h) { c.width = w; c.height = h; }
+    const x = c.getContext('2d'), pic = track.wide ? v : sharp(w);
+    if (!pic || (pic === v && v.readyState < 2)) return;
+    x.globalCompositeOperation = 'copy';
+    try { x.drawImage(pic, 0, 0, w, h); } catch { return; }
+    x.globalCompositeOperation = 'source-over';
+    melt(x, 0, h * (cinema ? 0.46 : 0.32), 0, h * (cinema ? 0.98 : 0.84), w, h);
+    if (beside()) melt(x, w * (track.wide ? 0.24 : 0.56), 0, w * (track.wide ? 0.84 : 1), 0, w, h);
+    else if (!track.wide || b.k < 1) { melt(x, w * 0.6, 0, w, 0, w, h); melt(x, w * 0.4, 0, 0, 0, w, h); if (b.k < 0.97) melt(x, 0, h * 0.2, 0, 0, w, h); }
+  }
+
+  function drawCover() {
+    let c = ui.plate.lastElementChild;
+    if (!c || c.dataset.old) { c = el('canvas'); ui.plate.append(c); }
+    const v = video(), box = ui.plate.clientWidth;
+    if (!box) return;
+    const full = Math.round(box * dpr()), w = track.wide ? Math.min(full, v.videoWidth || 1280) : full, h = Math.round((w * ui.plate.clientHeight) / box);
+    if (c.width !== w || c.height !== h) { c.width = w; c.height = h; }
+    const pic = track.wide ? v : sharp(w);
+    if (!pic || (pic === v && v.readyState < 2)) return;
+    const x = c.getContext('2d');
+    x.imageSmoothingQuality = 'high';
+    try { x.drawImage(pic, 0, 0, w, h); } catch {}
+  }
+  function drawArt(live) {
+    if (!track || !open) return;
+    if (ui.root.dataset.look === 'cover') drawCover(); else drawPoster(live);
+  }
+
+  // Leaves the old picture on top and lets it fade
+  function fadeOld(box) {
+    for (const n of box.querySelectorAll('[data-old]')) n.remove();
+    const c = box.lastElementChild;
+    if (!c || !open) { box.replaceChildren(); return; }
+    c.dataset.old = 1;
+    c.style.zIndex = 1;
+    c.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 800, delay: 180, easing: 'ease', fill: 'both' }).onfinish = () => c.remove();
+  }
+
+  // A video that is only a still picture gets redrawn once a second instead of on every frame
+  let probe = null, lastLook = null, sameFor = 0, lastLive = 0, lastProbe = 0;
+  function drawLive(now, v) {
+    if (!track.wide || v.paused || v.readyState < 2) return;
+    if (now - lastProbe > 900) {
+      lastProbe = now;
+      probe = probe || el('canvas', { width: 16, height: 9 }).getContext('2d', { willReadFrequently: true });
+      try {
+        probe.drawImage(v, 0, 0, 16, 9);
+        const d = probe.getImageData(0, 0, 16, 9).data;
+        const change = lastLook ? d.reduce((a, b, i) => a + Math.abs(b - lastLook[i]), 0) / d.length : 99;
+        sameFor = change < 0.8 ? sameFor + 1 : 0;
+        lastLook = d;
+      } catch { sameFor = 0; }
+    }
+    if (now - lastLive < (sameFor > 3 ? 1000 : 32)) return;
+    lastLive = now;
+    drawArt(true);
+  }
+
+  // ---------- Layout ----------
+  function applyView() {
+    if (!track || !open) return;
+    const has = !!(track.lyrics && lines.length);
+    const view = cinema ? 'solo' : pref === 'queue' ? 'queue' : pref === 'lyrics' && has ? 'lyrics' : 'solo';
+    const moved = ui.root.dataset.view !== view || ui.root.dataset.look !== shown();
+    if (moved && ui.root.classList.contains('show')) fadeOld(ui.poster);
+    ui.root.dataset.look = shown();
+    ui.root.dataset.view = view;
+    if (ui.root.dataset.look !== shown()) ui.root.dataset.look = shown();
+    ui.root.classList.toggle('subs', subs);
+    ui.lyricsBtn.setAttribute('aria-pressed', String(pref === 'lyrics'));
+    ui.lyricsBtn.classList.toggle('off', !has);
+    ui.queueBtn.setAttribute('aria-pressed', String(pref === 'queue'));
+    ui.roman.hidden = !lines.some((l) => l.sub);
+    ui.roman.setAttribute('aria-pressed', String(subs));
+    ui.cinemaBtn.setAttribute('aria-pressed', String(cinema));
+    if (view === 'lyrics') place(true);
+    requestAnimationFrame(() => drawArt());
+  }
+  function relayout() {
+    for (const l of lines) l.h = 0;
+    if (track && ui.root.dataset.look !== shown()) return applyView();
+    drawArt();
+    if (ui.root.dataset.view === 'lyrics') place(true);
+  }
+
+  function setView(name) {
+    if (name === 'lyrics' && track && !track.lyrics) {
+      toast(track.looking ? 'Looking for lyrics' : 'No lyrics for this song');
+      if (pref === 'queue') { pref = 'lyrics'; applyView(); }
+      return;
+    }
+    if (name === 'queue' && cinema) leaveCinema();
+    pref = pref === name ? 'solo' : name;
+    store.set('view', pref);
+    if (pref === 'queue') fillQueue();
+    if (cinema) { active = -2; if (pref !== 'lyrics') setCaption(null); }
+    applyView();
+  }
+  function switchLook() {
+    if (cinema) return leaveCinema();
+    look = look === 'cover' ? 'poster' : 'cover';
+    store.set('look', look);
+    applyView();
+    if (look !== shown()) toast('This cover is too small for a poster');
+  }
+  function toggleSubs() {
+    if (!lines.some((l) => l.sub)) return toast('No romanized reading for this song');
+    subs = !subs;
+    store.set('subs', subs);
+    ui.root.classList.toggle('subs', subs);
+    ui.roman.setAttribute('aria-pressed', String(subs));
+    active = -2;
+    relayout();
+  }
+
+  // ---------- Cinema ----------
+  const toggleCinema = () => (cinema ? leaveCinema() : enterCinema());
+  function enterCinema() {
+    if (!track) return;
+    cinema = true;
+    active = -2;
+    if (!document.fullscreenElement) ui.host.requestFullscreen().then(() => { cinemaFull = true; }, () => {});
+    applyView();
+    showCard();
+    wake();
+  }
+  function leaveCinema() {
+    cinema = false;
+    clearTimeout(cardTimer);
+    ui.card.classList.remove('on');
+    ui.root.classList.remove('titles');
+    setCaption(null);
+    if (cinemaFull && document.fullscreenElement) document.exitFullscreen().catch(() => {});
+    cinemaFull = false;
+    active = -2;
+    applyView();
+  }
+  document.addEventListener('fullscreenchange', () => {
+    if (!open) return;
+    if (!document.fullscreenElement && cinema && cinemaFull) leaveCinema();
+    setTimeout(() => open && relayout(), 60);
+  });
+  // The song's title, like a film's
+  function showCard() {
+    ui.cardTitle.textContent = track.title;
+    ui.cardArtist.textContent = track.artist;
+    ui.root.classList.add('titles');
+    ui.card.classList.remove('on');
+    requestAnimationFrame(() => ui.card.classList.add('on'));
+    clearTimeout(cardTimer);
+    cardTimer = setTimeout(() => { ui.card.classList.remove('on'); ui.root.classList.remove('titles'); }, 4600);
+  }
+  function setCaption(l) {
+    for (const n of ui.caption.children) {
+      if (n.dataset.old) continue;
+      n.dataset.old = 1;
+      n.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 360, easing: 'ease', fill: 'both' }).onfinish = () => n.remove();
+    }
+    if (!l || l.rest || !l.text) return;
+    const n = el('p', { lang: track.lang }, l.text, l.sub && subs ? el('small', {}, l.sub) : null);
+    ui.caption.append(n);
+    n.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 620, delay: 90, easing: 'ease', fill: 'backwards' });
+  }
+
+  // ---------- Lyrics ----------
+  // Marks that must not start a line, and Latin syllables of one word, stay with what comes before them
+  const CLINGS = /^[\s、。，．・！？!?,.;:)\]」』】〉》…ー～〜ぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮ]/;
+  function wordNodes(words) {
+    const out = [];
+    let group = null, before = '';
+    for (const w of words) {
+      const joined = group && (CLINGS.test(w.s) || (/[\p{Script=Latin}'’-]$/u.test(before) && /^[\p{Script=Latin}'’-]/u.test(w.s)) || (/\p{Script=Hangul}$/u.test(before) && /^\p{Script=Hangul}/u.test(w.s)));
+      if (!joined) { group = el('span', { class: 'g' }); out.push(group); }
+      group.append(w.node);
+      before = w.s;
+    }
+    return out;
+  }
+
+  function setLines(data) {
+    lines = []; active = -2; free = 0;
+    ui.lyrics.className = 'side lyrics' + (data && !data.synced ? ' plain' : '');
+    ui.lyrics.scrollTop = 0;
+    setCaption(null);
+    if (!data) { ui.lyrics.replaceChildren(); return; }
+    const all = data.lines.map((l) => l.text).join('');
+    const lang = track.lang = /[\u3040-\u30ff]/.test(all) ? 'ja' : /[\uac00-\ud7af]/.test(all) ? 'ko' : /[\u3400-\u9fff]/.test(all) ? 'zh' : /[ăđơưạảấầẩẫậắằẳẵặẹẻẽếềểễệỉịọỏốồổỗộớờởỡợụủứừửữựỳỵỷỹ]/i.test(all) ? 'vi' : '';
+    lines = data.lines.map((l) => {
+      if (l.rest) return { ...l, node: el('div', { class: 'line rest' }, el('b'), el('b'), el('b')) };
+      const words = (l.words || []).map((w) => ({ ...w, p: -1, node: el('span', { class: 'w' }, w.s) }));
+      const node = el(data.synced ? 'button' : 'p', { class: 'line', lang }, ...(words.length ? wordNodes(words) : [l.text]), l.sub ? el('small', {}, l.sub) : null);
+      if (data.synced) { node.tabIndex = -1; node.addEventListener('click', () => { endFree(); seekTo(l.t - track.offset + 0.01); }); }
+      return { ...l, words, node };
+    });
+    ui.lyrics.replaceChildren(...lines.map((l) => l.node));
+  }
+
+  const NEAR = [1, 0.5, 0.42, 0.35, 0.29, 0.24];
+  // Moves every line with one transform and one opacity each, so scrolling stays cheap.
+  // Lines further down start a little later, which makes the page flow instead of jump.
+  function place(jump) {
+    if (!lines.length || !lines[0].node.isConnected || ui.lyrics.classList.contains('plain')) return;
+    const H = ui.lyrics.clientHeight, focus = Math.max(0, active);
+    let y = 0;
+    for (const l of lines) l.h = l.h || l.node.offsetHeight;
+    lines.forEach((l, i) => { l.y = y; if (!l.rest || i === active) y += l.h; });
+    free = clamp(free, -lines[focus].y, y - lines[focus].y - lines[focus].h);
+    const base = lines[focus].y - H * 0.35 + free;
+    lines.forEach((l, i) => {
+      const at = l.y - base, s = l.node.style, mid = (at + l.h / 2) / H, far = mid < -0.25 || mid > 1.25, on = i === active;
+      const edge = smooth(0.02, 0.2, mid) * (1 - smooth(0.74, 0.98, mid));
+      s.setProperty('--lag', jump || free ? '0s' : clamp(i - focus + 1, 0, 9) * 0.034 + 's');
+      s.transform = `translate3d(0,${at.toFixed(1)}px,0) scale(${on ? 1 : 0.965})`;
+      s.opacity = l.rest ? (on ? 1 : 0) : ((on ? 1 : free ? 0.55 : NEAR[Math.min(5, Math.abs(i - focus))]) * edge).toFixed(3);
+      if (l.far !== far) { l.far = far; l.node.classList.toggle('far', far); }
+      if (l.on !== on) { l.on = on; l.node.classList.toggle('on', on); }
+    });
+  }
+
+  function onWheel(e) {
+    if (ui.lyrics.classList.contains('plain')) return;
+    e.preventDefault();
+    free += e.deltaMode ? e.deltaY * 40 : e.deltaY;
+    ui.lyrics.classList.add('free');
+    place(true);
+    clearTimeout(freeTimer);
+    freeTimer = setTimeout(() => { endFree(); place(); }, 3200);
+  }
+  function endFree() { free = 0; clearTimeout(freeTimer); ui.lyrics.classList.remove('free'); }
+
+  const indexAt = (now) => {
+    let i = -1;
+    while (i + 1 < lines.length && lines[i + 1].t <= now + (lines[i + 1].words && lines[i + 1].words.length ? 0.05 : 0.18)) i++;
+    return i;
+  };
+  const synced = () => lines.length && lines[0].t != null;
+
+  function followLyrics(time) {
+    if (!synced()) return;
+    const inView = ui.root.dataset.view === 'lyrics';
+    if (!inView && !(cinema && pref === 'lyrics')) return;
+    const now = time + track.offset, i = indexAt(now);
+    if (i !== active) {
+      const jump = Math.abs(i - active) > 3;
+      active = i;
+      if (inView) place(jump); else setCaption(lines[i]);
+    }
+    const l = lines[i];
+    if (!l || !inView) return;
+    if (l.rest) {
+      const k = clamp((now - l.t) / (l.end - l.t), 0, 1) * 3;
+      [...l.node.children].forEach((b, n) => { const o = (0.26 + 0.74 * clamp(k - n, 0, 1)).toFixed(2); if (b.style.opacity !== o) b.style.opacity = o; });
+      l.node.classList.toggle('ending', l.end - now < 0.55);
+    } else for (const w of l.words || []) {
+      const p = Math.round(clamp((now - w.t) / Math.max(0.05, w.d), 0, 1) * 100);
+      if (p === w.p) continue;
+      w.p = p;
+      w.node.style.setProperty('--p', p);
+      w.node.classList.toggle('up', p > 0);
+      w.node.classList.toggle('held', w.d >= 1 && p > 8 && p < 100);
+    }
+  }
+
+  // ---------- Up next ----------
+  function readQueue() {
+    const out = [], seen = new Set([page.vid]);
+    const add = (a, title, by) => {
+      let id;
+      try { id = new URL(a.href).searchParams.get('v'); } catch { return; }
+      title = (title || '').trim();
+      if (!id || !title || seen.has(id)) return;
+      seen.add(id);
+      out.push({ a, id, title, by: (by || '').trim().replace(/\s*-\s*Topic$/, '') });
+    };
+    const read = (r, s) => { const n = r && $(s, r); return n ? n.textContent : ''; };
+    const panel = [...document.querySelectorAll('ytd-watch-flexy ytd-playlist-panel-video-renderer')];
+    if (page.listSize && panel.length) {
+      const here = panel.findIndex((x) => x.hasAttribute('selected'));
+      for (const r of panel.slice(here + 1)) { const a = $('a[href*="/watch"]', r); if (a) add(a, read(r, '#video-title'), read(r, '#byline')); }
+    }
+    for (const a of document.querySelectorAll('#secondary a[href*="/watch?v="], #related a[href*="/watch?v="]')) {
+      const r = a.closest('yt-lockup-view-model, ytd-compact-video-renderer');
+      if (r) add(a, read(r, 'h3') || read(r, '#video-title'), read(r, '[class*="metadata-text"]') || read(r, '#channel-name #text'));
+    }
+    return out.slice(0, 30);
+  }
+  function fillQueue() {
+    if (pref !== 'queue') { ui.rows.replaceChildren(); return; }
+    const items = readQueue();
+    ui.rows.replaceChildren(...(items.length ? items.map((q) =>
+      el('button', { type: 'button', class: 'row', on: { click: () => q.a.click() } },
+        el('img', { src: `https://i.ytimg.com/vi/${q.id}/mqdefault.jpg`, alt: '', loading: 'lazy' }),
+        el('div', {}, el('p', {}, q.title), el('p', {}, q.by)))) : [el('p', { class: 'empty' }, 'YouTube has no suggestions yet. Open this list again in a few seconds.')]));
+  }
+
+  // ---------- Controls ----------
+  const fill = (input, value, max) => { if (Number(input.value) === Number(value) && input.style.length) return; input.value = value; input.style.setProperty('--p', (100 * value) / max + '%'); };
+  const seekTo = (s) => send({ do: 'seek', to: Math.max(0, s) });
+  const togglePlay = () => { const v = video(); if (v) v.paused ? v.play().catch(() => {}) : v.pause(); };
+  const toggleRepeat = () => { const v = video(); if (!v) return; v.loop = !v.loop; ui.repeat.setAttribute('aria-pressed', String(v.loop)); toast(v.loop ? 'Repeating this song' : 'Repeat is off'); };
+  const toggleFull = () => (document.fullscreenElement ? document.exitFullscreen() : ui.host.requestFullscreen()).catch(() => {});
+  function goPrev() {
+    const v = video();
+    if (v && (v.currentTime > 4 || page.listIndex <= 0)) seekTo(0); else send({ do: 'prev' });
+  }
+  function onSeekInput() {
+    dragging = true;
+    const v = video(), t = (ui.seek.value / 1000) * (v.duration || 0);
+    ui.seek.style.setProperty('--p', ui.seek.value / 10 + '%');
+    ui.past.textContent = clock(t);
+    ui.left.textContent = '-' + clock(v.duration - t);
+  }
+  function onSeekDone() { const v = video(); seekTo((ui.seek.value / 1000) * (v.duration || 0)); setTimeout(() => { dragging = false; }, 200); }
+  function onPeek(e) {
+    const v = video(), r = ui.seek.getBoundingClientRect(), k = clamp((e.clientX - r.left) / r.width, 0, 1);
+    if (!v || !v.duration || e.clientY > r.bottom + 4) return ui.scrub.classList.remove('over');
+    ui.scrub.classList.add('over');
+    ui.peek.textContent = clock(k * v.duration);
+    ui.peek.style.transform = `translateX(${(k * r.width).toFixed(1)}px) translateX(-50%)`;
+  }
+  function onVolume() { volDrag = true; ui.volume.style.setProperty('--p', ui.volume.value + '%'); send({ do: 'volume', to: ui.volume.value }); }
+
+  function syncPlay() {
+    const v = video();
+    if (!ui || !v) return;
+    ui.root.classList.toggle('paused', v.paused);
+    ui.play.ariaLabel = v.paused ? 'Play' : 'Pause';
+  }
+  for (const type of ['play', 'pause', 'seeked', 'loadeddata']) document.addEventListener(type, (e) => {
+    if (!open || e.target !== video()) return;
+    if (type === 'play' || type === 'pause') syncPlay();
+    if (track && track.wide) drawArt(true);
+  }, true);
+
+  // ---------- Mini player ----------
+  async function toggleMini() {
+    if (mini) return mini.close();
+    const v = video();
+    if (!Mini.supported) return v && v.requestPictureInPicture ? v.requestPictureInPicture().catch(() => toast('Mini player is not available here')) : toast('Mini player is not available here');
+    try {
+      const css = ui.miniCss || (ui.miniCss = await text('mini.css'));
+      mini = await Mini.open({
+        css, fonts,
+        act: { play: togglePlay, prev: goPrev, next: () => send({ do: 'next' }), back: () => seekTo(video().currentTime - 5), ahead: () => seekTo(video().currentTime + 5), seek: (k) => seekTo(k * (video().duration || 0)) },
+        onTick: miniTick,
+        onClose: () => { mini = null; if (!open) stopPoll(); }
+      });
+    } catch { mini = null; return toast('Mini player could not open'); }
+    startPoll();
+    if (track) { mini.song(track.title, track.artist); mini.art(miniArt(), track.back); }
+    miniTick();
+    hide();
+  }
+  function miniTick() {
+    const v = video();
+    if (!mini || !v) return;
+    const l = track && synced() ? lines[indexAt(v.currentTime + track.offset)] : null;
+    mini.tick(v.duration ? v.currentTime / v.duration : 0, v.paused, l && l.text ? l.text : '');
+  }
+
+  // ---------- Every frame ----------
+  function frame(now) {
+    if (!open) return;
+    raf = requestAnimationFrame(frame);
+    if (now - lastTick < 30) return;
+    const v = video();
+    if (!v || ui.root.style.display === 'none') return;
+    const beat = now - lastTick;
+    lastTick = now;
+    slow += beat;
+    // The light moves so slowly that 20 frames a second look the same as 60
+    if (slow > 46) { slow = 0; bg.draw(now, !v.paused, calm.matches, cinema ? 0.62 : 1); breathe(now, v.paused); }
+    if (track) { drawLive(now, v); followLyrics(v.currentTime); }
+    if (!dragging && v.duration && isFinite(v.duration)) {
+      fill(ui.seek, Math.round((v.currentTime / v.duration) * 1000), 1000);
+      const a = clock(v.currentTime), b = '-' + clock(v.duration - v.currentTime);
+      if (ui.past.textContent !== a) ui.past.textContent = a;
+      if (ui.left.textContent !== b) ui.left.textContent = b;
+    }
+  }
+  let slow = 0, lung = 0;
+  // Almost nothing: the poster swells by under one percent, or the glow behind the cover widens a little
+  function breathe(now, paused) {
+    if (calm.matches) return;
+    lung += ((paused ? 0 : 1) - lung) * 0.06;
+    if (lung < 0.004) return;
+    const k = lung * (0.5 - 0.5 * Math.cos(now / 1400));
+    if (ui.root.dataset.look !== 'cover') ui.poster.style.scale = (1 + 0.009 * k).toFixed(5);
+    else ui.halo.style.scale = (1 + 0.06 * k).toFixed(4);
+  }
+
+  function nudge(d) {
+    if (!track || !track.lyrics || !track.lyrics.synced) return;
+    track.offset = Math.round((track.offset + d) * 10) / 10;
+    store.set('off:' + track.vid, track.offset);
+    toast(track.offset ? `Lyrics ${Math.abs(track.offset)} s ${track.offset > 0 ? 'earlier' : 'later'}` : 'Lyrics at original timing');
+  }
+
+  addEventListener('keydown', (e) => {
+    if (e.altKey && !e.ctrlKey && !e.metaKey && e.code === 'KeyM') { e.preventDefault(); e.stopImmediatePropagation(); toggle(); return; }
+    if (!open || e.ctrlKey || e.metaKey || e.altKey || ui.root.style.display === 'none') return;
+    if (e.key === 'Tab') { wake(); return; }
+    const v = video(), at = ui.host.shadowRoot.activeElement;
+    if ((e.key === ' ' || e.key === 'Enter') && at && at.tagName === 'BUTTON' && at.matches(':focus-visible')) { e.stopImmediatePropagation(); return; }
+    const act = {
+      ' ': togglePlay, k: togglePlay, Escape: () => (cinema ? leaveCinema() : hide()), f: toggleFull, n: () => send({ do: 'next' }), p: goPrev,
+      l: () => setView('lyrics'), q: () => setView('queue'), r: toggleRepeat, v: switchLook, c: toggleCinema, i: toggleMini, t: toggleSubs,
+      m: () => send({ do: 'volume', to: page.volume && !page.muted ? 0 : 60 }),
+      ArrowLeft: () => seekTo(v.currentTime - 5), ArrowRight: () => seekTo(v.currentTime + 5),
+      ArrowUp: () => send({ do: 'volume', to: page.volume + 5 }), ArrowDown: () => send({ do: 'volume', to: page.volume - 5 }),
+      '[': () => nudge(-0.5), ']': () => nudge(0.5)
+    }[e.key.length === 1 ? e.key.toLowerCase() : e.key];
+    e.stopImmediatePropagation();
+    if (act) { e.preventDefault(); act(); }
+  }, true);
+
+  // ---------- The button in YouTube's player ----------
+  function addButton() {
+    if (!onWatch()) return;
+    const box = $('#movie_player .ytp-right-controls-left') || $('#movie_player .ytp-right-controls');
+    if (!box || $('.gocnhac-btn', box)) return;
+    document.querySelectorAll('.gocnhac-btn').forEach((b) => b.remove());
+    const b = el('button', { type: 'button', class: 'ytp-button gocnhac-btn', title: 'Listening Room (Alt+M)', ariaLabel: 'Open Listening Room' }, icon(I.note, 2));
+    b.addEventListener('click', (e) => { e.stopPropagation(); show(); });
+    box.prepend(b);
+  }
+
+  chrome.runtime.onMessage.addListener((m) => { if (m.ask === 'toggle') toggle(); });
+  for (const [k, set] of [['view', (v) => { pref = v; }], ['look', (v) => { look = v; }], ['subs', (v) => { subs = v; }]]) store.get(k).then((v) => { if (v != null) set(v); });
+  document.addEventListener('yt-navigate-finish', () => { addButton(); if (open && !onWatch()) hide(); });
+  setInterval(addButton, 2000);
+  addButton();
+})();

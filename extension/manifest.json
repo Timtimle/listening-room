@@ -1,0 +1,36 @@
+{
+  "manifest_version": 3,
+  "name": "Listening Room for YouTube",
+  "version": "2.0.0",
+  "description": "A clean, beautiful now-playing screen with synced lyrics, right on youtube.com.",
+  "minimum_chrome_version": "119",
+  "permissions": ["storage"],
+  "host_permissions": [
+    "https://lrclib.net/*",
+    "https://music.163.com/*",
+    "https://i.ytimg.com/*"
+  ],
+  "background": { "service_worker": "background.js" },
+  "action": {
+    "default_title": "Open Listening Room",
+    "default_icon": { "16": "icons/16.png", "32": "icons/32.png", "48": "icons/48.png", "128": "icons/128.png" }
+  },
+  "icons": { "16": "icons/16.png", "32": "icons/32.png", "48": "icons/48.png", "128": "icons/128.png" },
+  "content_scripts": [
+    {
+      "matches": ["https://www.youtube.com/*"],
+      "js": ["page.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": ["https://www.youtube.com/*"],
+      "js": ["lyrics.js", "kit.js", "art.js", "light.js", "mini.js", "content.js"],
+      "css": ["button.css"],
+      "run_at": "document_idle"
+    }
+  ],
+  "web_accessible_resources": [
+    { "resources": ["overlay.css", "mini.css", "fonts/*"], "matches": ["https://www.youtube.com/*"] }
+  ]
+}
