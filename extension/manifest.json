@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Listening Room for YouTube",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "description": "A clean, beautiful now-playing screen with synced lyrics, right on youtube.com.",
   "minimum_chrome_version": "119",
   "permissions": ["storage"],
@@ -25,7 +25,7 @@
     },
     {
       "matches": ["https://www.youtube.com/*"],
-      "js": ["lyrics.js", "romaji.js", "kit.js", "art.js", "light.js", "pulse.js", "mini.js", "content.js"],
+      "js": ["lyrics.js", "romaji.js", "kit.js", "art.js", "light.js", "pulse.js", "fx.js", "mini.js", "content.js"],
       "css": ["button.css"],
       "run_at": "document_idle"
     }

@@ -109,6 +109,37 @@ input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; width: 1px; 
 .root[data-look=cover].idle:not(.paused) .art, .root[data-look=cover].idle:not(.paused) .info, .root[data-look=cover].idle:not(.paused) .scrub { transform: translateY(calc(var(--u) * 3.4)); }
 .root[data-look=poster].idle:not(.paused) .info, .root[data-look=poster].idle:not(.paused) .scrub { transform: translateY(calc(var(--u) * 6.4)); }
 
+/* Effects */
+.motes { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+.rays { position: absolute; display: none; pointer-events: none; }
+.root[data-fx=spectrum] .rays { display: block; }
+.art > .rays { left: calc(var(--u) * -5.4); top: calc(var(--u) * -5.4); width: calc(100% + var(--u) * 10.8); height: calc(100% + var(--u) * 10.8); }
+.scrub > .rays { left: 0; bottom: calc(100% - var(--u) * .35); width: 100%; height: calc(var(--u) * 3.4); }
+.root > .rays { left: 50%; bottom: 2.6vh; width: calc(var(--u) * 34); height: calc(var(--u) * 3.6); translate: -50% 0; transition: opacity .6s ease; }
+.root:not(.idle) > .rays { opacity: 0; }
+.root[data-fx=spectrum][data-look=poster] .scrub { margin-top: calc(var(--u) * 4.1); }
+.root[data-fx=heartbeat] .plate { will-change: scale; }
+
+/* Effects panel */
+.panel { position: absolute; right: calc(var(--u) * 1.6); bottom: calc(var(--u) * 5.1); width: max(262px, calc(var(--u) * 19)); padding: calc(var(--u) * .5); border-radius: calc(var(--u) * 1.05); background: rgba(24, 24, 28, .93); box-shadow: 0 calc(var(--u) * 1.2) calc(var(--u) * 3.4) rgba(0, 0, 0, .4), inset 0 0 0 1px rgba(255, 255, 255, .07); transform-origin: 78% 100%; transform: translateY(8px) scale(.96); opacity: 0; visibility: hidden; transition: opacity .16s ease, transform .4s var(--spring), visibility 0s .16s; }
+.panel.on { opacity: 1; visibility: visible; transform: none; transition-delay: 0s; }
+.switch { display: flex; align-items: center; justify-content: space-between; width: 100%; min-height: 44px; padding: calc(var(--u) * .5) calc(var(--u) * .85); font: 600 max(14px, calc(var(--u) * 1.02))/1.3 var(--display); text-align: left; }
+.switch i { position: relative; flex: none; width: 42px; height: 25px; border-radius: 99px; background: rgba(255, 255, 255, .18); transition: background .25s ease; }
+.switch i::after { content: ""; position: absolute; left: 2px; top: 2px; width: 21px; height: 21px; border-radius: 50%; background: #fff; box-shadow: 0 1px 3px rgba(0, 0, 0, .3); transition: transform .4s var(--spring); }
+.switch[aria-checked=true] i { background: var(--tint, rgba(255, 255, 255, .55)); }
+.switch[aria-checked=true] i::after { transform: translateX(17px); }
+.picks { display: flex; flex-direction: column; padding: calc(var(--u) * .3) 0; border-block: 1px solid rgba(255, 255, 255, .075); transition: opacity .25s ease; }
+.picks button { position: relative; text-align: left; padding: calc(var(--u) * .5) calc(var(--u) * .85); min-height: 44px; border-radius: calc(var(--u) * .6); transition: background var(--quick) ease; }
+.picks button:hover { background: rgba(255, 255, 255, .07); }
+.picks button[aria-checked=true] { background: rgba(255, 255, 255, .13); }
+.picks b, .picks small { display: block; }
+.picks b { font: 600 max(13px, calc(var(--u) * .96))/1.35 var(--display); }
+.picks small { font-size: max(11.5px, calc(var(--u) * .8)); line-height: 1.4; color: rgba(255, 255, 255, .58); }
+.strength { display: flex; align-items: center; gap: calc(var(--u) * 1); padding: calc(var(--u) * .65) calc(var(--u) * .85) calc(var(--u) * .4); font-size: max(12px, calc(var(--u) * .86)); color: rgba(255, 255, 255, .66); transition: opacity .25s ease; }
+.panel.off .picks, .panel.off .strength { opacity: .5; }
+.note { display: none; padding: 0 calc(var(--u) * .85) calc(var(--u) * .6); font-size: max(11.5px, calc(var(--u) * .8)); line-height: 1.45; color: rgba(255, 255, 255, .6); }
+.panel.mute .note { display: block; }
+
 /* Lyrics */
 .side { position: absolute; left: 50vw; right: 6vw; top: 0; bottom: 0; opacity: 0; visibility: hidden; pointer-events: none; transform: translateX(3vw); transition: opacity var(--base) ease, transform var(--slow) var(--glide), visibility 0s var(--base); }
 .root[data-view=lyrics] .lyrics, .root[data-view=queue] .queue { opacity: 1; visibility: visible; pointer-events: auto; transform: none; transition-delay: 0s; }
@@ -201,6 +232,7 @@ input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; width: 1px; 
   .root.idle .art, .root.idle .info, .root.idle .scrub { transform: none !important; }
   .side { left: 7vw; right: 7vw; bottom: 190px; }
   .root:not([data-view=solo]) .dock { bottom: 176px; }
+  .root:not([data-view=solo]) .panel { bottom: 224px; }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition-duration: .01s !important; transition-delay: 0s !important; }

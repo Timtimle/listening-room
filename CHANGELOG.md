@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.2.0 (2026-12-30)
+
+- Music effects panel: an on/off switch, five effects (Heartbeat, Ripple, Liquid, Spectrum, Particles) and a strength slider. All of it is remembered. `E` opens the panel, `1` to `5` pick an effect, `B` turns it off.
+- The ribbons of light along the bottom are gone.
+- New listener: finds kicks, notes and tempo, and adjusts to quiet and loud music by itself.
+- Fixed: arrow keys on a focused slider also moved the song.
+
 ## 2.1.0 (2026-12-30)
 
 - Ribbons of light that move with the music. `B` turns them off.

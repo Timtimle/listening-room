@@ -3,7 +3,7 @@
   if (window.__gocnhac) return;
   window.__gocnhac = true;
 
-  const { readTitle, tidy, langOf, parseCaptions, isRomaji, joinRomaji, el, icon, I, clock, crisp, light, pulse, mini: Mini } = self.GocNhac;
+  const { readTitle, tidy, langOf, parseCaptions, isRomaji, joinRomaji, el, icon, I, clock, crisp, light, pulse, spring, rays, motes, lift, mini: Mini } = self.GocNhac;
   const $ = (s, r = document) => r.querySelector(s);
   const clamp = (x, a, b) => Math.min(b, Math.max(a, x));
   const smooth = (a, b, x) => { x = clamp((x - a) / (b - a), 0, 1); return x * x * (3 - 2 * x); };
@@ -23,7 +23,17 @@
   // ---------- State ----------
   let ui = null, bg = null, mini = null, fonts = [];
   const beat = pulse();
-  let moving = true;            // light that follows the music
+  // Effects that follow the music: which one, how strong, or none
+  const STYLES = [
+    ['heartbeat', 'Heartbeat', 'The picture beats with the drum'],
+    ['ripple', 'Ripple', 'Waves run out on every beat'],
+    ['liquid', 'Liquid', 'The light flows and swells'],
+    ['spectrum', 'Spectrum', 'Every note, drawn as fine rays'],
+    ['particles', 'Particles', 'Dust that dances in the light']
+  ];
+  let fx = { on: true, style: 'liquid', power: 50 };
+  const heart = spring();
+  let rings = [], tints = [[0.8, 0.8, 0.85], [0.8, 0.8, 0.85]], sinceKick = 9, ray = null, mote = null;
   let open = false, raf = 0, poll = 0, idleTimer = 0, toastTimer = 0, cardTimer = 0, freeTimer = 0, dimmed = '';
   let look = 'poster';          // cover | poster
   let cinema = false, cinemaFull = false;
@@ -44,6 +54,8 @@
     n.bg = el('canvas', { class: 'bg' });
     n.grain = el('div', { class: 'grain' });
     n.poster = el('div', { class: 'poster' });
+    n.motes = el('canvas', { class: 'motes', width: 1, height: 1 });
+    n.rays = el('canvas', { class: 'rays', width: 1, height: 1 });
     n.halo = el('canvas', { class: 'halo', width: 128, height: 128 });
     n.plate = el('div', { class: 'plate' });
     n.art = el('div', { class: 'art' }, n.halo, n.plate);
@@ -75,24 +87,34 @@
       el('div', { class: 'transport' }, n.prev, n.play, n.next),
       el('div', { class: 'vol' }, el('i', {}, icon(I.quiet)), n.volume, el('i', {}, loud)));
 
-    n.root = el('div', { class: 'root', tabIndex: -1, role: 'dialog', ariaLabel: 'Listening Room', data: { view: 'solo', look }, on: { pointermove: wake, pointerdown: wake } },
-      n.bg, n.poster, n.grain, n.card, n.caption, n.lyrics, n.queue, n.now,
+    // Effects panel: one switch, five styles, one slider
+    n.fxSwitch = el('button', { type: 'button', role: 'switch', class: 'switch', on: { click: toggleFx } }, el('span', {}, 'Follow the music'), el('i'));
+    n.picks = el('div', { class: 'picks', role: 'radiogroup', ariaLabel: 'Style' }, ...STYLES.map(([k, name, about]) => el('button', { type: 'button', role: 'radio', data: { fx: k }, on: { click: () => pickFx(k) } }, el('b', {}, name), el('small', {}, about))));
+    range('power', 'Strength', 100, () => { fx.power = Number(n.power.value); n.power.style.setProperty('--p', fx.power + '%'); }, saveFx);
+    n.panel = el('div', { class: 'panel', role: 'group', ariaLabel: 'Music effects' }, n.fxSwitch, n.picks, el('div', { class: 'strength' }, el('span', {}, 'Strength'), n.power), n.fxNote = el('p', { class: 'note' }, 'This video gives no sound to follow. The light moves on its own.'));
+
+    n.root = el('div', { class: 'root', tabIndex: -1, role: 'dialog', ariaLabel: 'Listening Room', data: { view: 'solo', look }, on: { pointermove: wake, pointerdown: (e) => { wake(); if (n.panel.classList.contains('on') && !e.composedPath().some((x) => x === n.panel || x === n.fxBtn)) togglePanel(false); } } },
+      n.bg, n.poster, n.motes, n.grain, n.card, n.caption, n.lyrics, n.queue, n.now,
       el('div', { class: 'corner top' },
         btn('miniBtn', 'Mini player', 'I', I.mini, toggleMini, 1.8),
         btn('cinemaBtn', 'Cinema', 'C', I.cinema, toggleCinema, 1.8),
         btn('closeBtn', 'Close', 'Esc', I.close, hide, 1.9)),
       el('div', { class: 'corner dock' },
         btn('lookBtn', 'Cover or poster', 'V', I.look, switchLook, 1.8),
+        btn('fxBtn', 'Music effects', 'E', I.effects, togglePanel, 1.9),
         btn('repeat', 'Repeat', 'R', I.repeat, toggleRepeat, 1.8),
         btn('roman', 'Romanized', 'T', I.roman, toggleSubs, 1.7),
         btn('lyricsBtn', 'Lyrics', 'L', I.lyrics, () => setView('lyrics'), 1.8),
         btn('queueBtn', 'Up next', 'Q', I.queue, () => setView('queue'), 2)),
-      n.toast);
+      n.panel, n.toast);
     if (!Mini.supported && !document.pictureInPictureEnabled) n.miniBtn.hidden = true;
     shadow.append(el('style', {}, css), n.root);
     n.host = host;
     ui = n;
     bg = light(n.bg);
+    ray = rays(n.rays);
+    mote = motes(n.motes);
+    showFx();
     const g = el('canvas', { width: 128, height: 128 }), x = g.getContext('2d'), d = x.createImageData(128, 128);
     for (let i = 0; i < d.data.length; i += 4) { d.data[i] = d.data[i + 1] = d.data[i + 2] = Math.random() * 255; d.data[i + 3] = 255; }
     x.putImageData(d, 0, 0);
@@ -125,7 +147,7 @@
     send({ do: 'state' });
     startPoll();
     if (track) applyView();
-    if (moving && !beat.out.live) beat.attach(video());
+    if (fx.on && !beat.live) beat.attach(video());
     raf = requestAnimationFrame(frame);
     syncPlay();
     wake();
@@ -141,6 +163,8 @@
     for (const t of [idleTimer, freeTimer, cardTimer, toastTimer, sharpTimer]) clearTimeout(t);
     removeEventListener('resize', onResize);
     if (!mini) stopPoll();
+    togglePanel(false);
+    rings = []; ray.clear(); mote.clear();
     ui.root.classList.remove('show', 'idle');
     document.documentElement.style.overflow = dimmed;
     if (document.fullscreenElement === ui.host) document.exitFullscreen().catch(() => {});
@@ -165,7 +189,7 @@
   function wake() {
     ui.root.classList.remove('idle');
     clearTimeout(idleTimer);
-    idleTimer = setTimeout(() => open && !dragging && ui.root.classList.add('idle'), cinema ? 2200 : 3600);
+    idleTimer = setTimeout(() => open && !dragging && !ui.panel.classList.contains('on') && ui.root.classList.add('idle'), cinema ? 2200 : 3600);
   }
   function toast(t) {
     ui.toast.textContent = t;
@@ -219,6 +243,8 @@
       mine.made.clear();
       const src = img || video(), look = bg.set(src, square(src));
       mine.back = look.picture;
+      tints = look.tints.map((c) => lift(c));
+      ui.root.style.setProperty('--tint', `rgb(${lift(look.tints[0], 0.12).map((c) => Math.round(c * 205))})`);
       const h = ui.halo.getContext('2d'), g = h.createRadialGradient(64, 64, 30, 64, 64, 64);
       for (const [at, a] of EASE) g.addColorStop(at, `rgba(0,0,0,${a})`);
       h.globalCompositeOperation = 'copy';
@@ -230,7 +256,8 @@
       if (mini) mini.art(miniArt(), mine.back);
     });
 
-    if (open && moving) beat.attach(v);
+    if (open && fx.on) beat.attach(v);
+    rings = [];
     const [offset, chosen] = await Promise.all([store.get('off:' + vid), store.get('from:' + vid)]);
     if (mine !== track) return;
     mine.offset = offset || 0;
@@ -515,6 +542,7 @@
     ui.roman.hidden = !lines.some((l) => l.sub);
     ui.roman.setAttribute('aria-pressed', String(subs));
     ui.cinemaBtn.setAttribute('aria-pressed', String(cinema));
+    placeRays();
     if (view === 'lyrics') place(true);
     requestAnimationFrame(() => drawArt());
   }
@@ -546,12 +574,77 @@
     applyView();
     if (look !== shown()) toast('This cover is too small for a poster');
   }
-  function toggleMoving() {
-    moving = !moving;
-    store.set('moving', moving);
-    if (moving) beat.attach(video()); else beat.close();
-    toast(moving ? 'Moving with the music' : 'Still background');
+  // ---------- Effects that follow the music ----------
+  function togglePanel(on) {
+    const show = typeof on === 'boolean' ? on : !ui.panel.classList.contains('on');
+    ui.panel.classList.toggle('on', show);
+    ui.fxBtn.setAttribute('aria-expanded', String(show));
+    wake();
   }
+  const saveFx = () => store.set('fx', fx);
+  function toggleFx() {
+    fx.on = !fx.on;
+    saveFx();
+    if (fx.on) beat.attach(video()); else beat.close();
+    showFx();
+    toast(fx.on ? 'Following the music' : 'Effects off');
+  }
+  function pickFx(style) {
+    const was = fx.on;
+    fx = { ...fx, style, on: true };
+    saveFx();
+    if (!was) beat.attach(video());
+    rings = [];
+    showFx();
+  }
+  function showFx() {
+    if (!ui) return;
+    ui.fxSwitch.setAttribute('aria-checked', String(fx.on));
+    ui.fxBtn.setAttribute('aria-pressed', String(fx.on));
+    ui.panel.classList.toggle('off', !fx.on);
+    for (const b of ui.picks.children) b.setAttribute('aria-checked', String(fx.on && b.dataset.fx === fx.style));
+    ui.power.value = fx.power;
+    ui.power.style.setProperty('--p', fx.power + '%');
+    ui.root.dataset.fx = fx.on && !calm.matches ? fx.style : 'off';
+    ray.clear(); mote.clear();
+    placeRays();
+    ui.art.style.scale = '';
+    ui.plate.style.scale = '';
+  }
+  // The spectrum stands around the cover, on the progress line, or at the foot of the cinema
+  function placeRays() {
+    const at = cinema ? ui.root : ui.root.dataset.look === 'cover' ? ui.art : ui.scrub;
+    if (ui.rays.parentNode !== at) at.prepend(ui.rays);
+  }
+  // One step of the chosen effect. Everything here answers to the sound itself.
+  function perform(ear, gap, now) {
+    const dt = gap / 1000, style = ui.root.dataset.fx, power = 0.3 + (fx.power / 100) * 1.4, d = dpr();
+    const strike = ear.kick || (sinceKick > 2.5 ? ear.beat * 0.7 : 0);
+    sinceKick = ear.kick ? 0 : sinceKick + dt;
+    const pic = ui.root.dataset.look === 'cover' ? ui.plate : ui.poster;
+    if (style === 'heartbeat') {
+      // Quiet music without a drum beats with its notes instead
+      if (strike) heart.kick(strike);
+      const x = heart.step(dt) * power;
+      if (pic === ui.plate) { ui.plate.style.scale = (1 + 0.026 * x).toFixed(4); ui.halo.style.scale = (1 + 0.12 * x).toFixed(4); } else ui.poster.style.scale = (1 + 0.014 * x).toFixed(5);
+    } else if (style === 'ripple') {
+      rings = rings.map((r) => [r[0], r[1], r[2] + dt, r[3], r[4]]).filter((r) => r[2] < 2.7);
+      if (ear.beat) {
+        const r = pic.getBoundingClientRect(), y = r.top + r.height * (pic === ui.plate ? 0.5 : 0.42);
+        rings = [[((r.left + r.width / 2) / innerWidth - 0.5) * (innerWidth / innerHeight), y / innerHeight - 0.5, 0, 0, ear.beat], ...rings].slice(0, 3);
+      }
+      for (const r of rings) r[3] = r[4] * Math.min(1.3, power) * smooth(0, 0.12, r[2]) * (1 - r[2] / 2.7) ** 1.6;
+    } else if (style === 'spectrum') {
+      const u = Math.min(innerWidth / 100, (innerHeight * 1.7778) / 100);
+      if (ui.rays.parentNode === ui.art) ray.ring(ear.rays, { w: ui.plate.offsetWidth, h: ui.plate.offsetHeight, corner: u * 0.7, u, pad: u * 5.4, d }, tints, power);
+      else ray.line(ear.rays, { w: ui.rays.clientWidth, h: ui.rays.clientHeight, u, d }, tints, power);
+    } else if (style === 'particles') {
+      const r = pic.getBoundingClientRect(), u = Math.min(innerWidth / 100, (innerHeight * 1.7778) / 100);
+      mote.draw(dt, now, ear, { w: innerWidth, h: innerHeight, u, centre: [(r.left + r.width / 2) / innerWidth, (r.top + r.height * 0.45) / innerHeight], quiet: ui.root.dataset.view === 'solo' ? 2 : 0.49 }, tints, power);
+    }
+    return { ear, liquid: style === 'liquid' ? Math.min(1.5, power) * ear.presence : 0, rings };
+  }
+
   function toggleSubs() {
     if (!lines.some((l) => l.sub)) return toast('No romanized reading for this song');
     subs = !subs;
@@ -833,12 +926,20 @@
     lastTick = now;
     const v = video();
     if (!v || ui.root.style.display === 'none') return;
-    const dance = moving && !away && !v.paused && !calm.matches;
-    beat.rest(!dance);
-    beat.read();
+    const dance = fx.on && !away && !v.paused && !calm.matches;
+    // Asked every frame: Chrome does not reliably announce a change here
+    if (calm.matches !== ui.calm) { ui.calm = calm.matches; showFx(); }
     if (away !== ui.away) { ui.away = away; ui.root.classList.toggle('away', away); }
     slow += gap;
-    if (!away && slow > (dance && beat.out.live ? 0 : 46)) { slow = 0; bg.draw(now, !v.paused, calm.matches, cinema ? 0.62 : 1, beat.out); breathe(now, v.paused); }
+    if (!away) {
+      beat.rest(!dance);
+      const ear = beat.read(gap / 1000), busy = fx.on && !calm.matches && (dance || ear.presence > 0 || rings.length);
+      const show = busy ? perform(ear, gap, now) : {};
+      // The background needs every frame only when it is the one that dances
+      if (slow > (busy && (show.liquid || rings.length) ? 0 : 46)) { slow = 0; bg.draw(now, !v.paused, calm.matches, { level: cinema ? 0.62 : 1, ...show }); breathe(now, v.paused); }
+      const mute = fx.on && dance && !beat.live && v.currentTime > 6;
+      if (mute !== ui.mute) { ui.mute = mute; ui.panel.classList.toggle('mute', mute); }
+    } else beat.rest(true);
     if (track) { drawLive(now, v, away); followLyrics(v.currentTime); }
     if (!dragging && v.duration && isFinite(v.duration)) {
       fill(ui.seek, Math.round((v.currentTime / v.duration) * 1000), 1000);
@@ -853,10 +954,10 @@
     if (calm.matches) return;
     lung += ((paused ? 0 : 1) - lung) * 0.06;
     if (lung < 0.004) return;
-    // With sound to follow, the picture leans on the bass instead of breathing on its own
-    const k = beat.out.live && moving ? lung * beat.out.bass : lung * (0.5 - 0.5 * Math.cos(now / 1400));
+    if (ui.root.dataset.fx === 'heartbeat' && beat.live) return;
+    const k = lung * (0.5 - 0.5 * Math.cos(now / 1400));
     if (ui.root.dataset.look !== 'cover') ui.poster.style.scale = (1 + 0.009 * k).toFixed(5);
-    else ui.halo.style.scale = (1 + 0.08 * k).toFixed(4);
+    else ui.halo.style.scale = (1 + 0.06 * k).toFixed(4);
   }
 
   function nudge(d) {
@@ -872,13 +973,15 @@
     if (e.key === 'Tab') { wake(); return; }
     const v = video(), at = ui.host.shadowRoot.activeElement;
     if ((e.key === ' ' || e.key === 'Enter') && at && at.tagName === 'BUTTON' && at.matches(':focus-visible')) { e.stopImmediatePropagation(); return; }
+    // Arrow keys on a slider belong to the slider
+    if (at && at.type === 'range' && /^(Arrow|Home|End|Page)/.test(e.key)) { e.stopImmediatePropagation(); return; }
     const act = {
-      ' ': togglePlay, k: togglePlay, Escape: () => (cinema ? leaveCinema() : hide()), f: toggleFull, n: () => send({ do: 'next' }), p: goPrev,
-      l: () => setView('lyrics'), q: () => setView('queue'), r: toggleRepeat, s: nextSource, b: toggleMoving, v: switchLook, c: toggleCinema, i: toggleMini, t: toggleSubs,
+      ' ': togglePlay, k: togglePlay, Escape: () => (ui.panel.classList.contains('on') ? togglePanel(false) : cinema ? leaveCinema() : hide()), f: toggleFull, n: () => send({ do: 'next' }), p: goPrev,
+      l: () => setView('lyrics'), q: () => setView('queue'), r: toggleRepeat, s: nextSource, b: toggleFx, e: togglePanel, v: switchLook, c: toggleCinema, i: toggleMini, t: toggleSubs,
       m: () => send({ do: 'volume', to: page.volume && !page.muted ? 0 : 60 }),
       ArrowLeft: () => seekTo(v.currentTime - 5), ArrowRight: () => seekTo(v.currentTime + 5),
       ArrowUp: () => send({ do: 'volume', to: page.volume + 5 }), ArrowDown: () => send({ do: 'volume', to: page.volume - 5 }),
-      '[': () => nudge(-0.5), ']': () => nudge(0.5)
+      '[': () => nudge(-0.5), ']': () => nudge(0.5), ...Object.fromEntries(STYLES.map(([k, name], i) => [i + 1, () => { pickFx(k); toast(name); }]))
     }[e.key.length === 1 ? e.key.toLowerCase() : e.key];
     e.stopImmediatePropagation();
     if (act) { e.preventDefault(); act(); }
@@ -896,7 +999,7 @@
   }
 
   chrome.runtime.onMessage.addListener((m) => { if (m.ask === 'toggle') toggle(); });
-  for (const [k, set] of [['view', (v) => { pref = v; }], ['look', (v) => { look = v; }], ['subs', (v) => { subs = v; }], ['moving', (v) => { moving = v; }]]) store.get(k).then((v) => { if (v != null) set(v); });
+  for (const [k, set] of [['view', (v) => { pref = v; }], ['look', (v) => { look = v; }], ['subs', (v) => { subs = v; }], ['fx', (v) => { fx = { ...fx, ...v }; if (ui) showFx(); }]]) store.get(k).then((v) => { if (v != null) set(v); });
   document.addEventListener('yt-navigate-finish', () => { addButton(); if (open && !onWatch()) hide(); });
   setInterval(addButton, 2000);
   addButton();

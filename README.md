@@ -20,12 +20,26 @@ It works on youtube.com, not only YouTube Music. YouTube keeps doing the playing
 ## What it does
 
 - **Backgrounds from the artwork.** Colours are taken from the video's own picture and move slowly, like light in a dark room. No picture comes from anywhere else.
-- **Moves with the music.** Soft ribbons of light along the bottom rock with the bass, the middle and the treble. The sound is only read, never changed.
+- **Follows the music, if you want it to.** Five effects driven by the real sound of the song, with a strength slider and an off switch. See below.
 - **Synced lyrics.** Word by word when the source has word timing, line by line otherwise. Click a line to jump to it, scroll to read ahead.
 - **YouTube's captions as a second source.** Used when no matching lyrics exist. If the words are wrong, `S` moves to the next source and the choice is remembered for that video.
 - **Romanized reading** under each line, joined into words, when the source provides one.
 - **Music videos stay videos.** Album uploads show the cover; music videos play inside the frame, with baked-in black bars cut away.
-- **Light on the machine.** The background is drawn at 320 pixels wide and stops when you pause. With another window in front, such as a game, the light stands still and only lyrics and video go on.
+- **Light on the machine.** The background is drawn at 320 pixels wide and stops when you pause. With another window in front, such as a game, the effects and the light stand still and only lyrics and video go on.
+
+## Music effects
+
+Open the panel with the waveform button or `E`. `B` switches everything on or off, `1` to `5` pick an effect directly. Your choice is remembered.
+
+| | Effect | What you see |
+|---|---|---|
+| `1` | Heartbeat | The picture beats with the drum and settles like a spring |
+| `2` | Ripple | A ring runs out from the picture on every beat and bends the light it passes |
+| `3` | Liquid | The background flows: slow swells for the bass, folds for the middle |
+| `4` | Spectrum | Fine rays around the cover, or along the progress line in poster view |
+| `5` | Particles | Dust in three sizes, each listening to one part of the music |
+
+Sensitivity adjusts itself, so a quiet piano moves the picture as much as a loud band. Colours come from the artwork. Effects stay off when the system asks for reduced motion.
 
 ## Install
 
@@ -49,7 +63,8 @@ To update, replace the folder and press the reload button on the extension's car
 | `N` `P` | Next, previous | `Q` | Up next |
 | `R` | Repeat this song | `T` | Romanized reading |
 | `[` `]` | Lyrics later or earlier | `S` | Next lyrics source |
-| `F` | Full screen | `B` | Light follows the music, on or off |
+| `F` | Full screen | `E` | Music effects panel |
+| `B` | Effects on or off | `1` … `5` | Pick an effect |
 
 `Esc` leaves cinema first, then closes the screen.
 
@@ -63,7 +78,8 @@ To update, replace the folder and press the reload button on the extension's car
 | `lyrics.js` | Reads LRC and YRC, reads video titles, matches songs |
 | `romaji.js` | Joins romanized syllables into words |
 | `light.js` | The WebGL background |
-| `pulse.js` | Turns the sound into bass, middle and treble levels |
+| `pulse.js` | Listens: levels, spectrum, kicks, notes and tempo |
+| `fx.js` | Draws the spectrum and particles, and the spring behind the heartbeat |
 | `art.js` | Enlarges and sharpens small covers, once per song |
 | `mini.js` | The Document Picture-in-Picture window |
 | `kit.js` | Elements, icons, time |
@@ -71,6 +87,7 @@ To update, replace the folder and press the reload button on the extension's car
 A few choices worth knowing:
 
 - **Song matching is strict.** Title, artist and length must agree. A version by another artist only counts when it is in the language of the song, which stops foreign covers from slipping in.
+- **The sound is a copy.** `captureStream()` gives the analyser its own copy of the audio, so what you hear never passes through the extension and no extra permission is needed.
 - **Fades are baked in.** The poster's soft edges are drawn into its canvas once instead of being masked by CSS on every frame.
 - **Small covers are not stretched.** If a picture cannot fill the screen cleanly, the song uses the cover view.
 - **Everything is isolated** in a shadow root, so YouTube's styles and the extension's never meet.
@@ -83,13 +100,14 @@ node --test
 
 ## Privacy
 
-To find lyrics, the song title and artist are sent to [LRCLIB](https://lrclib.net) and NetEase Cloud Music. Nothing else leaves the browser: no analytics, no account data, no sign-in cookies. Settings and found lyrics are kept in the browser's local storage.
+To find lyrics, the song title and artist are sent to [LRCLIB](https://lrclib.net) and NetEase Cloud Music. Nothing else leaves the browser: no analytics, no account data, no sign-in cookies. The music effects read the sound live inside the tab; nothing is recorded, saved or sent. Settings and found lyrics are kept in the browser's local storage.
 
 ## Limits
 
 - Lyrics depend on those two sources and on the video's captions. Some songs have neither, and automatic captions often mishear singing.
 - Joining romaji into words is a best guess. When a line does not fit, the syllables stay as they came.
 - NetEase's interface is not a documented public API and may stop working.
+- A video whose sound the browser will not share cannot drive the effects. The panel says so and the light moves on its own.
 - YouTube changes its page from time to time, which can break the player button or the up-next list.
 
 ## Credits
