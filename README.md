@@ -4,20 +4,18 @@ A now-playing screen for regular YouTube. Press one key on any video and the pag
 
 ![Poster view with synced lyrics and romanized reading](docs/poster.jpg)
 
-<sub>The song, lyrics and artwork in these pictures are samples made for this page.</sub>
-
 It works on youtube.com, not only YouTube Music. YouTube keeps doing the playing, so playlists, autoplay and your account behave as usual.
 
 ## Views
 
-| Cover | Cinema |
+| Cinema, album upload | Cinema, music video |
 |---|---|
-| ![Cover view](docs/cover.jpg) | ![Cinema mode](docs/cinema.jpg) |
-| The cover with controls, lyrics alongside. | Full screen, lyrics as subtitles, everything else fades away. |
+| ![Cinema mode with a lyric caption](docs/cinema.jpg) | ![Cinema mode playing a music video, controls showing](docs/music-video.jpg) |
 
-**Mini player.** A small window that stays on top of your other work.
-
-<img src="docs/mini.png" alt="Mini player: wide, with controls, and tall" width="620">
+- **Poster.** The artwork fills the height of the screen and melts into the background, lyrics alongside.
+- **Cover.** A square cover with the controls under it. Songs whose picture is too small for Poster use this view.
+- **Cinema.** Full screen. The title appears like a film's, lyrics sit like subtitles, and the controls fade until you move the mouse.
+- **Mini player.** A small window that stays on top of your other work, with the current line and playback buttons.
 
 ## What it does
 
@@ -93,6 +91,7 @@ To find lyrics, the song title and artist are sent to [LRCLIB](https://lrclib.ne
 - Lyrics from LRCLIB and NetEase Cloud Music.
 - [Inter](https://rsms.me/inter/) by Rasmus Andersson, under the SIL Open Font License. See `extension/fonts/LICENSE-Inter.txt`.
 - Built with the help of Claude.
+- Screenshots show the extension on real videos. The artwork, video frames and lyrics in them belong to their respective owners.
 
 This is a personal project and is not affiliated with YouTube, Google or any lyrics provider.
 
